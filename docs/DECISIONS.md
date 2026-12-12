@@ -8,3 +8,11 @@
 4. **Error normalization**: All errors—including FastAPI request validation errors (`422`), `StarletteHTTPException`, typed `AppError` subclasses, and unexpected `500` errors—are serialized as `{"error": {"code": ..., "message": ..., "request_id": ...}}` with no stack traces.
 5. **Sensitive settings representation**: `llm_api_key` and `api_key` on `Settings` use `Field(default="", repr=False)` so secrets never appear in object representations or logs while remaining plain strings for header/client use.
 6. **Fixtures (`tests/fixtures/`)**: `dirty.csv` uses raw CSV text so duplicate headers (`name`, ` name `) and blank lines are preserved accurately; `multi_sheet.xlsx` is generated with `openpyxl` containing `Summary` and `Orders` sheets.
+
+## Phase 1
+
+1. **Phase 1 dependencies**: Added `python-multipart`, `pandas`, `numpy`, `duckdb`, `charset-normalizer`, and `sqlalchemy` (plus `pandas-stubs` and `types-openpyxl` in `dev`), recompiled into `requirements.lock`.
+2. **Percent string normalization**: Percent strings such as `"12.5%"` are parsed as percentage-point floats (`12.5`) and logged, matching Section 10's representation of percentages (e.g. `30.0` with `"format": "percent"`).
+3. **Boolean vs text preservation**: Only native Python `bool` values are typed as `boolean` during cleaning; text values like `"Yes"`/`"No"` (such as `attrition` in `hr.csv`) remain `text` so values are not altered silently.
+4. **SQLite `NullPool` and lazy engine init**: SQLite uses `NullPool` so file handles close immediately after each transaction (avoiding locked temporary files on Windows tests). The engine initializes in FastAPI `lifespan` and lazily via `get_db_engine` if `TestClient` is called without a lifespan context.
+5. **Missing `X-Session-ID` status code**: Dataset endpoints return `401` (`MISSING_SESSION`) when `X-Session-ID` is missing or blank, and `404` (`DATASET_NOT_FOUND`) when accessing a dataset owned by another session.

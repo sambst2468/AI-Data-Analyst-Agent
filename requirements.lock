@@ -22,7 +22,9 @@ certifi==2026.11.20
     #   httpx
     #   requests
 charset-normalizer==3.5.3
-    # via requests
+    # via
+    #   ai-data-analyst (pyproject.toml)
+    #   requests
 click==8.5.1
     # via uvicorn
 colorama==0.4.6 ; sys_platform == 'win32'
@@ -33,6 +35,8 @@ cyclonedx-python-lib==11.14.0
     # via pip-audit
 defusedxml==0.7.1
     # via py-serializable
+duckdb==2.0.1
+    # via ai-data-analyst (pyproject.toml)
 et-xmlfile==2.0.0
     # via openpyxl
 fastapi==0.167.0
@@ -72,6 +76,11 @@ mypy-extensions==1.2.0
     # via
     #   librt
     #   mypy
+numpy==2.5.5
+    # via
+    #   ai-data-analyst (pyproject.toml)
+    #   pandas
+    #   pandas-stubs
 openpyxl==3.1.5
     # via ai-data-analyst (pyproject.toml)
 opentelemetry-api==1.46.1
@@ -83,6 +92,10 @@ packaging==26.4
     #   pip-audit
     #   pip-requirements-parser
     #   pytest
+pandas==3.1.2
+    # via ai-data-analyst (pyproject.toml)
+pandas-stubs==3.1.2.261202
+    # via ai-data-analyst (pyproject.toml)
 pathspec==1.1.1
     # via mypy
 pip==26.3.1
@@ -122,10 +135,14 @@ pytest==9.2.0
     #   pytest-cov
 pytest-cov==7.1.0
     # via ai-data-analyst (pyproject.toml)
+python-dateutil==4.0.0
+    # via pandas
 python-dotenv==1.2.4
     # via
     #   pydantic-settings
     #   uvicorn
+python-multipart==0.0.34
+    # via ai-data-analyst (pyproject.toml)
 pyyaml==6.0.4
     # via uvicorn
 requests==2.34.2
@@ -138,12 +155,16 @@ ruff==0.17.7
     # via ai-data-analyst (pyproject.toml)
 sortedcontainers==2.4.0
     # via cyclonedx-python-lib
+sqlalchemy==2.1.10
+    # via ai-data-analyst (pyproject.toml)
 starlette==1.10.0
     # via fastapi
 tomli==2.5.0
     # via pip-audit
 tomli-w==1.2.0
     # via pip-audit
+types-openpyxl==3.1.5.20261204
+    # via ai-data-analyst (pyproject.toml)
 typing-extensions==4.16.0
     # via
     #   anyio
@@ -154,6 +175,7 @@ typing-extensions==4.16.0
     #   pydantic
     #   pydantic-core
     #   pydantic-settings
+    #   sqlalchemy
     #   starlette
     #   typing-inspection
 typing-inspection==0.4.5
@@ -161,6 +183,10 @@ typing-inspection==0.4.5
     #   fastapi
     #   pydantic
     #   pydantic-settings
+tzdata==2026.6
+    # via
+    #   pandas
+    #   python-dateutil
 urllib3==2.8.0
     # via requests
 uvicorn==0.56.0
