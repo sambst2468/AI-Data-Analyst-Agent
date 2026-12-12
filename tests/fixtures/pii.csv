@@ -1,0 +1,4 @@
+employee_id,full_name,email,phone,address,department,score
+P001,Aarav Sharma,aarav.sharma@example.com,+1-555-010-1001,"101 Market St, Austin, TX",Sales,88
+P002,Maya Lin,maya.lin@example.org,+1-555-010-1002,"202 Oak Ave, Seattle, WA",Engineering,94
+P003,Liam OConnor,liam.oconnor@example.net,+1-555-010-1003,"303 Pine Rd, Denver, CO",Support,79
