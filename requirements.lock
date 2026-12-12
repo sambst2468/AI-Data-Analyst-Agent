@@ -157,6 +157,8 @@ sortedcontainers==2.4.0
     # via cyclonedx-python-lib
 sqlalchemy==2.1.10
     # via ai-data-analyst (pyproject.toml)
+sqlglot==30.40.0
+    # via ai-data-analyst (pyproject.toml)
 starlette==1.10.0
     # via fastapi
 tomli==2.5.0

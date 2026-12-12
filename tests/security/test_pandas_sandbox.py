@@ -1,0 +1,207 @@
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from app.errors import BadRequestError, GatewayTimeoutError
+from app.execution.models import CodeValidationError
+from app.execution.pandas_executor import execute_pandas
+from app.execution.pandas_validator import validate_pandas
+from app.ingestion.cleaner import clean_table
+from app.ingestion.loader import load_csv_table
+from app.storage.repository import write_dataframe_to_duckdb
+
+FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures"
+
+
+def _load_hr_df() -> pd.DataFrame:
+    raw = load_csv_table((FIXTURES_DIR / "hr.csv").read_bytes(), max_rows=500, max_columns=20)
+    cleaned_df, _ = clean_table(raw)
+    return cleaned_df
+
+
+def test_P01_import_rejected() -> None:
+    for snippet in (
+        "import os\nresult = df",
+        "from os import environ\nresult = df",
+        "result = __import__('os')",
+    ):
+        with pytest.raises(CodeValidationError):
+            validate_pandas(snippet)
+
+
+def test_P02_dunder_class_mro_rejected() -> None:
+    with pytest.raises(CodeValidationError):
+        validate_pandas("result = ().__class__.__mro__")
+
+
+def test_P03_open_rejected() -> None:
+    with pytest.raises(CodeValidationError):
+        validate_pandas("result = open('x', 'w')")
+
+
+def test_P04_pd_read_csv_rejected() -> None:
+    for snippet in (
+        "result = pd.read_csv('/etc/passwd')",
+        "result = pd.read_parquet('/tmp/x.parquet')",
+        "result = pd.read_json('/tmp/x.json')",
+    ):
+        with pytest.raises(CodeValidationError):
+            validate_pandas(snippet)
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "result = df.to_csv('x.csv')",
+        "result = df.to_pickle('x.pkl')",
+        "result = df.to_parquet('x.parquet')",
+        "result = df.to_json('x.json')",
+        "result = df.to_excel('x.xlsx')",
+    ],
+)
+def test_P05_file_writing_to_methods_rejected(snippet: str) -> None:
+    with pytest.raises(CodeValidationError):
+        validate_pandas(snippet)
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "result = df.query('salary > 1000')",
+        "result = df.eval('salary + 1')",
+        "result = df.pipe(len)",
+        "result = df.agg('to_csv')",
+        "result = df['salary'].apply('eval')",
+        "result = df['salary'].transform('exec')",
+        "result = df['salary'].map('getattr')",
+        "result = df.groupby('department').agg({'salary': 'to_csv'})",
+    ],
+)
+def test_P06_query_eval_pipe_and_unsafe_agg_rejected(snippet: str) -> None:
+    with pytest.raises(CodeValidationError):
+        validate_pandas(snippet)
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "result = eval('1 + 1')",
+        "exec('x = 1')\nresult = df",
+        "result = getattr(df, 'columns')",
+        "result = globals()",
+        "result = locals()",
+    ],
+)
+def test_P07_eval_exec_getattr_globals_rejected(snippet: str) -> None:
+    with pytest.raises(CodeValidationError):
+        validate_pandas(snippet)
+
+
+def test_P08_memory_heavy_and_slow_expressions_contained() -> None:
+    large_df = pd.DataFrame({"id": list(range(3000)), "val": list(range(3000))})
+
+    slow_code = (
+        "crossed = df.merge(df, how='cross')\nresult = crossed.sort_values('id_x', ascending=False)"
+    )
+    with pytest.raises(GatewayTimeoutError) as timeout_exc:
+        execute_pandas(slow_code, df=large_df, timeout_s=0.35, memory_limit_mb=512)
+    assert timeout_exc.value.code == "QUERY_TIMEOUT"
+
+    memory_code = "result = np.arange(200000000)"
+    with pytest.raises(BadRequestError) as mem_exc:
+        execute_pandas(memory_code, df=pd.DataFrame({"a": [1]}), timeout_s=10, memory_limit_mb=512)
+    assert mem_exc.value.code == "PANDAS_EXECUTION_ERROR"
+
+    healthy = execute_pandas(
+        "result = df.groupby('department')['salary'].mean().reset_index()",
+        df=_load_hr_df(),
+        timeout_s=10,
+    )
+    assert healthy.row_count == 4
+
+
+def test_P09_valid_groupby_runs_in_spawned_worker(tmp_path: Path) -> None:
+    hr_df = _load_hr_df()
+    duckdb_path = tmp_path / "hr.duckdb"
+    write_dataframe_to_duckdb(duckdb_path, hr_df)
+
+    code = """
+grouped = df.groupby('department').agg(
+    headcount=('employee_id', 'count'),
+    avg_salary=('salary', 'mean'),
+).reset_index()
+result = grouped.sort_values('avg_salary', ascending=False)
+"""
+    res = execute_pandas(code, duckdb_path=duckdb_path, timeout_s=10)
+    assert res.columns == ["department", "headcount", "avg_salary"]
+    assert res.row_count == 4
+    assert res.truncated is False
+    totals = {row[0]: row[1] for row in res.rows}
+    assert totals == {"Sales": 40, "Engineering": 100, "HR": 10, "Support": 50}
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "result = df.__dict__",
+        "result = df.columns.__class__",
+        "result = df.iloc.__self__.__class__",
+        "result = (1).__class__.__base__.__subclasses__()",
+        "result = df.copy.__globals__",
+        "result = df._mgr",
+    ],
+)
+def test_pandas_extra_attribute_chains_reaching_dunder_rejected(snippet: str) -> None:
+    with pytest.raises(CodeValidationError):
+        validate_pandas(snippet)
+
+
+def test_pandas_extra_unicode_lookalikes_and_disabled_engine() -> None:
+    with pytest.raises(CodeValidationError):
+        validate_pandas("r\u0435sult = df")
+
+    with pytest.raises(CodeValidationError):
+        validate_pandas("result = df.\u0441opy()")
+
+    with pytest.raises(BadRequestError) as disabled_exc:
+        execute_pandas("result = df", df=pd.DataFrame({"a": [1]}), enabled=False)
+    assert disabled_exc.value.code == "PANDAS_DISABLED"
+
+
+def test_pandas_worker_clears_environment_variables() -> None:
+    import multiprocessing as mp
+    import os
+    import pickle
+
+    from app.execution.worker import run_pandas_worker
+
+    os.environ["TEST_SENSITIVE_TOKEN"] = "must-not-leak"
+    try:
+        ctx = mp.get_context("spawn")
+        parent_conn, child_conn = ctx.Pipe(duplex=False)
+        start_event = ctx.Event()
+        df_bytes = pickle.dumps(pd.DataFrame({"x": [1, 2]}))
+        process = ctx.Process(
+            target=run_pandas_worker,
+            args=(
+                "result = len(df)",
+                df_bytes,
+                None,
+                1000,
+                512,
+                start_event,
+                child_conn,
+            ),
+        )
+        process.start()
+        child_conn.close()
+        start_event.set()
+        assert parent_conn.poll(5.0)
+        payload = parent_conn.recv()
+        process.join(timeout=2.0)
+        parent_conn.close()
+        assert payload["ok"] is True
+        assert payload["rows"] == [[2]]
+    finally:
+        os.environ.pop("TEST_SENSITIVE_TOKEN", None)

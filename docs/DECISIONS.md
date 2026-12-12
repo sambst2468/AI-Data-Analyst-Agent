@@ -16,3 +16,9 @@
 3. **Boolean vs text preservation**: Only native Python `bool` values are typed as `boolean` during cleaning; text values like `"Yes"`/`"No"` (such as `attrition` in `hr.csv`) remain `text` so values are not altered silently.
 4. **SQLite `NullPool` and lazy engine init**: SQLite uses `NullPool` so file handles close immediately after each transaction (avoiding locked temporary files on Windows tests). The engine initializes in FastAPI `lifespan` and lazily via `get_db_engine` if `TestClient` is called without a lifespan context.
 5. **Missing `X-Session-ID` status code**: Dataset endpoints return `401` (`MISSING_SESSION`) when `X-Session-ID` is missing or blank, and `404` (`DATASET_NOT_FOUND`) when accessing a dataset owned by another session.
+
+## Phase 2
+
+1. **Phase 2 dependency**: Added `sqlglot` to `pyproject.toml` and recompiled `requirements.lock`.
+2. **SQL ASCII & literal separation**: SQL keywords, identifiers, table names, and function names must be ASCII (blocking Unicode lookalikes), while single-quoted string literals may contain Unicode (such as `'München'`).
+3. **Pandas worker isolation on Windows**: Uses `multiprocessing.get_context("spawn")` with `os.environ.clear()` and minimal `__builtins__`, synchronized via a start event so the parent process attaches a Win32 Job Object (`JOB_OBJECT_LIMIT_PROCESS_MEMORY` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before user Pandas code runs. On POSIX, `resource.setrlimit(RLIMIT_AS)` is applied inside the worker.

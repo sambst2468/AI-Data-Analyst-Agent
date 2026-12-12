@@ -20,6 +20,7 @@ dependencies = [
     "openpyxl>=3.1.5",
     "charset-normalizer>=3.4.0",
     "sqlalchemy>=2.0.36",
+    "sqlglot>=26.0.0",
 ]
 
 [project.optional-dependencies]
