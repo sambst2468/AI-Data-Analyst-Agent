@@ -1,11 +1,15 @@
+import zipfile
+from io import BytesIO
 from pathlib import Path
 
 import duckdb
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
+from sqlalchemy import select
 
 from app.config import Settings
 from app.main import create_app
+from app.storage.db import AnswerRecord, DatasetRecord, ReportRecord, make_session_factory
 
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures"
 
@@ -398,3 +402,230 @@ def test_single_sheet_xlsx_processes_immediately(tmp_path: Path) -> None:
         assert data["sheet"] == "Metrics"
         assert data["rows"] == 2
         assert data["cols"] == 2
+
+
+def test_delete_dataset_removes_files_duckdb_db_rows_and_second_delete_returns_404(
+    tmp_path: Path,
+) -> None:
+    with _make_client(tmp_path) as client:
+        hr_bytes = (FIXTURES_DIR / "hr.csv").read_bytes()
+        upload_resp = client.post(
+            "/api/v1/datasets",
+            headers=_headers(),
+            files={"file": ("hr.csv", hr_bytes, "text/csv")},
+        )
+        assert upload_resp.status_code == 200
+        dataset_id = upload_resp.json()["dataset_id"]
+
+        raw_path = tmp_path / "data" / "uploads" / f"{dataset_id}.csv"
+        duckdb_path = tmp_path / "data" / "duckdb" / f"{dataset_id}.duckdb"
+        reports_dir = tmp_path / "data" / "reports"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        report_file = reports_dir / f"{dataset_id}.pdf"
+        report_file.write_bytes(b"%PDF-1.4 dummy")
+
+        session_factory = make_session_factory(client.app.state.db_engine)
+        with session_factory() as db_session:
+            db_session.add(
+                AnswerRecord(
+                    id="ans-1",
+                    dataset_id=dataset_id,
+                    conversation_id="conv-1",
+                    question="How many rows?",
+                    response_json="{}",
+                    trace_json="{}",
+                )
+            )
+            db_session.add(
+                ReportRecord(
+                    id="rep-1",
+                    dataset_id=dataset_id,
+                    path=str(report_file),
+                )
+            )
+            db_session.commit()
+
+        assert raw_path.exists()
+        assert duckdb_path.exists()
+        assert report_file.exists()
+
+        first_delete = client.delete(f"/api/v1/datasets/{dataset_id}", headers=_headers())
+        assert first_delete.status_code == 200
+        assert first_delete.json() == {"deleted": True, "dataset_id": dataset_id}
+
+        assert not raw_path.exists()
+        assert not duckdb_path.exists()
+        assert not report_file.exists()
+
+        with session_factory() as db_session:
+            assert (
+                db_session.scalar(select(DatasetRecord).where(DatasetRecord.id == dataset_id))
+                is None
+            )
+            assert (
+                db_session.scalars(
+                    select(AnswerRecord).where(AnswerRecord.dataset_id == dataset_id)
+                ).all()
+                == []
+            )
+            assert (
+                db_session.scalars(
+                    select(ReportRecord).where(ReportRecord.dataset_id == dataset_id)
+                ).all()
+                == []
+            )
+
+        second_delete = client.delete(f"/api/v1/datasets/{dataset_id}", headers=_headers())
+        assert second_delete.status_code == 404
+        assert second_delete.json()["error"]["code"] == "DATASET_NOT_FOUND"
+
+
+def test_selecting_different_sheet_deletes_old_answers_and_reports(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        content = (FIXTURES_DIR / "multi_sheet.xlsx").read_bytes()
+        upload_resp = client.post(
+            "/api/v1/datasets",
+            headers=_headers(),
+            files={"file": ("multi_sheet.xlsx", content, "application/octet-stream")},
+        )
+        assert upload_resp.status_code == 200
+        dataset_id = upload_resp.json()["dataset_id"]
+
+        first_sheet = client.post(
+            f"/api/v1/datasets/{dataset_id}/sheet",
+            headers=_headers(),
+            json={"sheet": "Orders"},
+        )
+        assert first_sheet.status_code == 200
+
+        reports_dir = tmp_path / "data" / "reports"
+        reports_dir.mkdir(parents=True, exist_ok=True)
+        old_report_file = reports_dir / "old_report.pdf"
+        old_report_file.write_bytes(b"%PDF-1.4 old")
+
+        session_factory = make_session_factory(client.app.state.db_engine)
+        with session_factory() as db_session:
+            db_session.add(
+                AnswerRecord(
+                    id="ans-old",
+                    dataset_id=dataset_id,
+                    conversation_id="conv-old",
+                    question="Total orders?",
+                    response_json="{}",
+                    trace_json="{}",
+                )
+            )
+            db_session.add(
+                ReportRecord(
+                    id="rep-old",
+                    dataset_id=dataset_id,
+                    path=str(old_report_file),
+                )
+            )
+            db_session.commit()
+
+        second_sheet = client.post(
+            f"/api/v1/datasets/{dataset_id}/sheet",
+            headers=_headers(),
+            json={"sheet": "Summary"},
+        )
+        assert second_sheet.status_code == 200
+        assert second_sheet.json()["sheet"] == "Summary"
+
+        assert not old_report_file.exists()
+        with session_factory() as db_session:
+            assert (
+                db_session.scalars(
+                    select(AnswerRecord).where(AnswerRecord.dataset_id == dataset_id)
+                ).all()
+                == []
+            )
+            assert (
+                db_session.scalars(
+                    select(ReportRecord).where(ReportRecord.dataset_id == dataset_id)
+                ).all()
+                == []
+            )
+
+
+def test_loader_security_branches_encrypted_corrupt_oversized_and_signature_mismatch(
+    tmp_path: Path,
+) -> None:
+    with _make_client(tmp_path) as client:
+        encrypted_resp = client.post(
+            "/api/v1/datasets",
+            headers=_headers(),
+            files={
+                "file": (
+                    "encrypted.xlsx",
+                    b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1encrypted-payload",
+                    "application/octet-stream",
+                )
+            },
+        )
+        assert encrypted_resp.status_code == 400
+        assert encrypted_resp.json()["error"]["code"] == "ENCRYPTED_WORKBOOK"
+
+        corrupt_zip_resp = client.post(
+            "/api/v1/datasets",
+            headers=_headers(),
+            files={
+                "file": (
+                    "corrupt.xlsx",
+                    b"PK\x03\x04corrupted-zip-body",
+                    "application/octet-stream",
+                )
+            },
+        )
+        assert corrupt_zip_resp.status_code == 415
+        assert corrupt_zip_resp.json()["error"]["code"] == "INVALID_FILE_SIGNATURE"
+
+        non_xlsx_zip = BytesIO()
+        with zipfile.ZipFile(non_xlsx_zip, "w") as archive:
+            archive.writestr("readme.txt", "plain archive")
+        mismatch_xlsx_resp = client.post(
+            "/api/v1/datasets",
+            headers=_headers(),
+            files={
+                "file": (
+                    "wrong.xlsx",
+                    non_xlsx_zip.getvalue(),
+                    "application/octet-stream",
+                )
+            },
+        )
+        assert mismatch_xlsx_resp.status_code == 415
+        assert mismatch_xlsx_resp.json()["error"]["code"] == "INVALID_FILE_SIGNATURE"
+
+        csv_binary_resp = client.post(
+            "/api/v1/datasets",
+            headers=_headers(),
+            files={
+                "file": (
+                    "spoofed.csv",
+                    b"%PDF-1.4 binary payload",
+                    "text/csv",
+                )
+            },
+        )
+        assert csv_binary_resp.status_code == 415
+        assert csv_binary_resp.json()["error"]["code"] == "INVALID_FILE_SIGNATURE"
+
+        oversized_xlsx = BytesIO()
+        with zipfile.ZipFile(oversized_xlsx, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("[Content_Types].xml", "<Types/>")
+            archive.writestr("xl/workbook.xml", "<workbook/>")
+            archive.writestr("xl/media/huge.bin", b"0" * (101 * 1024 * 1024))
+        oversized_resp = client.post(
+            "/api/v1/datasets",
+            headers=_headers(),
+            files={
+                "file": (
+                    "zipbomb.xlsx",
+                    oversized_xlsx.getvalue(),
+                    "application/octet-stream",
+                )
+            },
+        )
+        assert oversized_resp.status_code == 400
+        assert oversized_resp.json()["error"]["code"] == "XLSX_SIZE_LIMIT"
