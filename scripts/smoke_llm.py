@@ -41,29 +41,59 @@ def _build_provider(settings: Settings) -> LLMProvider:
     raise RuntimeError(f"Unsupported LLM_PROVIDER: {settings.llm_provider}")
 
 
+def _format_cell(value: object) -> str:
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
 def _print_answer(index: int, fixture_name: str, question: str, answer: AnswerResponse) -> None:
-    print(f"[{index}] {fixture_name}: {question}")
-    print(f"  Status: {answer.status}")
-    print(f"  Code: {answer.code}")
-    print(f"  Text: {answer.text}")
+    print(f"[{index}] {fixture_name}: {question}", flush=True)
+    print(f"  Status: {answer.status}", flush=True)
+    print(f"  Code: {answer.code}", flush=True)
+    print(f"  Text: {answer.text}", flush=True)
+
+    if "identifier" in answer.columns and "value" in answer.columns:
+        id_idx = answer.columns.index("identifier")
+        val_idx = answer.columns.index("value")
+        flagged_items = [f"{row[id_idx]}={_format_cell(row[val_idx])}" for row in answer.rows]
+        summary = ", ".join(flagged_items) if flagged_items else "none"
+        print(f"  Flagged rows: {summary}", flush=True)
+
+    if "is_anomaly" in answer.columns and "period" in answer.columns:
+        period_idx = answer.columns.index("period")
+        anom_idx = answer.columns.index("is_anomaly")
+        flagged_periods = [str(row[period_idx]) for row in answer.rows if row[anom_idx]]
+        period_summary = ", ".join(flagged_periods) if flagged_periods else "none"
+        print(f"  Flagged periods: {period_summary}", flush=True)
+
     if answer.insights:
-        print("  Insights:")
+        print("  Insights:", flush=True)
         for insight in answer.insights:
             source = insight.get("source", "model")
             itype = insight.get("type", "observation")
             itext = insight.get("text", "")
-            print(f"    - [{source}] ({itype}) {itext}")
+            print(f"    - [{source}] ({itype}) {itext}", flush=True)
     else:
-        print("  Insights: none")
+        print("  Insights: none", flush=True)
 
 
 def run_smoke() -> int:
-    """Run three real LLM smoke questions against fixture datasets with one-line errors."""
+    """Run all three real LLM smoke questions against fixtures with one-line error reporting."""
     settings = Settings()
     fixtures_dir = Path(__file__).resolve().parent.parent / "tests" / "fixtures"
+    had_error = False
 
     try:
-        llm = _build_provider(settings)
+        try:
+            llm = _build_provider(settings)
+        except AppError as exc:
+            print(f"ERROR [{exc.code}]: {_one_line(exc.message)}", flush=True)
+            return 1
+        except Exception as exc:
+            print(f"ERROR [{type(exc).__name__}]: {_one_line(str(exc))}", flush=True)
+            return 1
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             run_settings = settings.model_copy(update={"data_dir": Path(tmp_dir)})
             engine = create_sqlite_engine(get_metadata_db_path(run_settings.data_dir))
@@ -72,36 +102,42 @@ def run_smoke() -> int:
             dataset_ids: dict[str, str] = {}
             try:
                 for idx, (fixture_name, question) in enumerate(SMOKE_CASES, start=1):
-                    if fixture_name not in dataset_ids:
-                        fixture_bytes = (fixtures_dir / fixture_name).read_bytes()
-                        uploaded = upload_dataset(
+                    try:
+                        if fixture_name not in dataset_ids:
+                            fixture_bytes = (fixtures_dir / fixture_name).read_bytes()
+                            uploaded = upload_dataset(
+                                settings=run_settings,
+                                repository=repository,
+                                filename=fixture_name,
+                                content=fixture_bytes,
+                                session_id="smoke-session",
+                            )
+                            dataset_ids[fixture_name] = uploaded.dataset_id
+                        answer = ask_question(
+                            dataset_id=dataset_ids[fixture_name],
+                            session_id="smoke-session",
+                            question=question,
+                            conversation_id=None,
                             settings=run_settings,
                             repository=repository,
-                            filename=fixture_name,
-                            content=fixture_bytes,
-                            session_id="smoke-session",
+                            llm=llm,
                         )
-                        dataset_ids[fixture_name] = uploaded.dataset_id
-                    answer = ask_question(
-                        dataset_id=dataset_ids[fixture_name],
-                        session_id="smoke-session",
-                        question=question,
-                        conversation_id=None,
-                        settings=run_settings,
-                        repository=repository,
-                        llm=llm,
-                    )
-                    _print_answer(idx, fixture_name, question, answer)
+                        _print_answer(idx, fixture_name, question, answer)
+                    except AppError as exc:
+                        had_error = True
+                        print(f"[{idx}] ERROR [{exc.code}]: {_one_line(exc.message)}", flush=True)
+                    except Exception as exc:
+                        had_error = True
+                        print(
+                            f"[{idx}] ERROR [{type(exc).__name__}]: {_one_line(str(exc))}",
+                            flush=True,
+                        )
             finally:
                 engine.dispose()
-    except AppError as exc:
-        print(f"ERROR [{exc.code}]: {_one_line(exc.message)}")
-        return 1
-    except Exception as exc:
-        print(f"ERROR [{type(exc).__name__}]: {_one_line(str(exc))}")
-        return 1
+    finally:
+        print("done", flush=True)
 
-    return 0
+    return 1 if had_error else 0
 
 
 if __name__ == "__main__":

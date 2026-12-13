@@ -151,7 +151,7 @@ def test_smoke_llm_prints_one_line_error_without_traceback(
         model_name = "test-model"
 
         def generate_structured(self, **_kwargs: Any) -> Any:
-            raise UpstreamLLMError("503 UNAVAILABLE high demand", code="LLM_FAILURE")
+            raise UpstreamLLMError("503 UNAVAILABLE\nhigh demand", code="LLM_FAILURE")
 
         def generate_text(self, **_kwargs: Any) -> Any:
             return "", None
@@ -161,9 +161,23 @@ def test_smoke_llm_prints_one_line_error_without_traceback(
     captured = capsys.readouterr()
     assert exit_code == 1
     lines = [line for line in captured.out.strip().splitlines() if line]
-    assert len(lines) == 1
-    assert "ERROR [LLM_FAILURE]:" in lines[0]
+    assert len(lines) == 4
+    assert lines[0].startswith("[1] ERROR [LLM_FAILURE]: 503 UNAVAILABLE high demand")
+    assert lines[1].startswith("[2] ERROR [LLM_FAILURE]: 503 UNAVAILABLE high demand")
+    assert lines[2].startswith("[3] ERROR [LLM_FAILURE]: 503 UNAVAILABLE high demand")
+    assert lines[3] == "done"
     assert "Traceback" not in captured.out
+
+    def _bad_provider(_settings: Settings) -> Any:
+        raise RuntimeError("Missing API config\ndetails")
+
+    monkeypatch.setattr(smoke_llm, "_build_provider", _bad_provider)
+    init_exit_code = smoke_llm.run_smoke()
+    init_out = capsys.readouterr().out
+    init_lines = [line for line in init_out.strip().splitlines() if line]
+    assert init_exit_code == 1
+    assert init_lines == ["ERROR [RuntimeError]: Missing API config details", "done"]
+    assert "Traceback" not in init_out
 
 
 def test_smoke_llm_runs_three_questions_and_reports_insight_source(
@@ -193,7 +207,7 @@ def test_smoke_llm_runs_three_questions_and_reports_insight_source(
                 insights=[
                     InsightDraft(
                         type="observation",
-                        template="{f1_label} is {f1}.",
+                        template="Top rate is {f1} for {f1_label}.",
                         fact_ids=["f1"],
                     )
                 ]
@@ -204,7 +218,7 @@ def test_smoke_llm_runs_three_questions_and_reports_insight_source(
                 insights=[
                     InsightDraft(
                         type="risk",
-                        template="{f1_label} is {f1}.",
+                        template="Found {f1} {f1_label}.",
                         fact_ids=["f1"],
                     )
                 ]
@@ -218,12 +232,15 @@ def test_smoke_llm_runs_three_questions_and_reports_insight_source(
     assert exit_code == 0
     assert "[1] hr.csv: Which department has the highest attrition rate?" in captured.out
     assert "[2] sales.csv: Is revenue trending up?" in captured.out
+    assert "Flagged periods: 2025-06" in captured.out
     assert "[3] hr.csv: Are there any unusual salaries?" in captured.out
+    assert "Flagged rows: E007=500000, E099=500000, E150=500000" in captured.out
     assert "[model] (observation)" in captured.out
     assert "[fallback] (observation)" in captured.out
     assert "[model] (risk)" in captured.out
     assert "Text:" in captured.out
     assert "Code:" in captured.out
+    assert captured.out.strip().splitlines()[-1] == "done"
 
 
 def test_orchestrator_uncovered_branches_sheet_pandas_truncated_and_intents(

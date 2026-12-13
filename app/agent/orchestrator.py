@@ -21,6 +21,7 @@ from app.execution.models import CodeValidationError, ExecutionResult
 from app.execution.pandas_executor import execute_pandas
 from app.execution.sql_executor import execute_sql
 from app.llm.base import InvalidLLMOutputError, LLMProvider, LLMUsage
+from app.schemas.analytics import AnomaliesResponse
 from app.schemas.answer import AnswerResponse, AnswerTrace
 from app.schemas.dataset import CleaningMetadata, DatasetProfile
 from app.schemas.plan import AnalysisPlan
@@ -51,6 +52,73 @@ def _validate_plan_columns(plan: AnalysisPlan, valid_columns: set[str]) -> None:
 
 def _is_numeric(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _pick_identifier_column(profile: DatasetProfile, available_columns: set[str]) -> str | None:
+    for col in profile.columns:
+        if col.name not in available_columns:
+            continue
+        lowered = col.name.lower()
+        if lowered == "id" or lowered.endswith("_id"):
+            return col.name
+    return None
+
+
+def _format_scalar(value: Any) -> str:
+    if _is_numeric(value):
+        fval = float(value)
+        if isinstance(value, int) or fval.is_integer():
+            return str(int(fval))
+        return f"{fval:.2f}".rstrip("0").rstrip(".")
+    return redact_text(str(value))
+
+
+def _build_anomaly_answer_text(
+    anom_resp: AnomaliesResponse,
+    id_column: str | None,
+) -> str:
+    total_flagged = sum(res.count for res in anom_resp.results)
+    if total_flagged == 0:
+        checked_parts: list[str] = []
+        for res in anom_resp.results:
+            lower = res.thresholds.get("lower")
+            upper = res.thresholds.get("upper")
+            if _is_numeric(lower) and _is_numeric(upper):
+                checked_parts.append(
+                    f"{res.column} (normal IQR range {_format_scalar(lower)} "
+                    f"to {_format_scalar(upper)})"
+                )
+            else:
+                checked_parts.append(res.column)
+        if checked_parts:
+            return f"No unusual values detected in {', '.join(checked_parts)}."
+        return "No unusual values detected in eligible numeric columns."
+
+    segments: list[str] = []
+    for res in anom_resp.results:
+        if res.count == 0:
+            continue
+        lower = res.thresholds.get("lower")
+        upper = res.thresholds.get("upper")
+        range_part = (
+            f" (normal IQR range {_format_scalar(lower)} to {_format_scalar(upper)})"
+            if _is_numeric(lower) and _is_numeric(upper)
+            else ""
+        )
+        id_prefix = f"{id_column}: " if id_column else ""
+        item_parts: list[str] = []
+        for item in res.flagged[:10]:
+            if id_column and id_column in item.row and item.row[id_column] is not None:
+                row_label = redact_text(str(item.row[id_column]))
+            else:
+                row_label = f"row {item.row_number}"
+            item_parts.append(f"{row_label}={_format_scalar(item.value)}")
+        extra = f", and {res.count - 10} more" if res.count > 10 else ""
+        segments.append(
+            f"{res.count} unusual value(s) in {res.column}{range_part}: "
+            f"{id_prefix}{', '.join(item_parts)}{extra}"
+        )
+    return f"Detected {'; '.join(segments)}."
 
 
 def _humanize_metric(col_name: str) -> str:
@@ -343,20 +411,29 @@ def ask_question(
             columns=selected_plan.columns or None,
             method="iqr",
         )
-        facts = build_facts_from_anomalies(anom_resp)
+        id_column = _pick_identifier_column(profile, {str(col) for col in dataframe.columns})
+        facts = build_facts_from_anomalies(anom_resp, id_column=id_column)
         insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
         _accumulate_usage(total_usage, ins_usage)
         flagged_rows: list[list[Any]] = []
         for res in anom_resp.results:
             for item in res.flagged:
-                flagged_rows.append([res.column, item.row_number, item.value, item.reason])
-        total_flagged = sum(res.count for res in anom_resp.results)
+                row_label = (
+                    redact_text(str(item.row[id_column]))
+                    if id_column and id_column in item.row and item.row[id_column] is not None
+                    else f"row {item.row_number}"
+                )
+                flagged_rows.append(
+                    [res.column, row_label, item.row_number, item.value, item.reason]
+                )
         response = AnswerResponse(
             answer_id=answer_id,
             conversation_id=resolved_conv_id,
             status="ok",
-            text=f"Detected {total_flagged} unusual value(s) using the IQR method.",
-            columns=["column", "row_number", "value", "reason"] if flagged_rows else [],
+            text=_build_anomaly_answer_text(anom_resp, id_column),
+            columns=(
+                ["column", "identifier", "row_number", "value", "reason"] if flagged_rows else []
+            ),
             rows=flagged_rows[:1000],
             truncated=len(flagged_rows) > 1000,
             chart=anom_resp.chart,
@@ -374,16 +451,24 @@ def ask_question(
             value_column=selected_plan.value_column,
             aggregation="auto",
         )
-        facts = build_facts_from_trends(trend_resp)
+        facts = build_facts_from_trends(trend_resp, metric_name=selected_plan.value_column)
         insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
         _accumulate_usage(total_usage, ins_usage)
-        trend_rows = [[pt.period, pt.value, pt.trend_value] for pt in trend_resp.points]
+        anomaly_periods = {item.period for item in trend_resp.anomalies}
+        trend_rows = [
+            [pt.period, pt.value, pt.trend_value, pt.period in anomaly_periods]
+            for pt in trend_resp.points
+        ]
         response = AnswerResponse(
             answer_id=answer_id,
             conversation_id=resolved_conv_id,
             status="ok",
             text=trend_resp.text,
-            columns=["period", selected_plan.value_column, "trend_value"] if trend_rows else [],
+            columns=(
+                ["period", selected_plan.value_column, "trend_value", "is_anomaly"]
+                if trend_rows
+                else []
+            ),
             rows=trend_rows,
             chart=trend_resp.chart,
             assumptions=selected_plan.assumptions,

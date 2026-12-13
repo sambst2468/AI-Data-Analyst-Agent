@@ -11,12 +11,20 @@ _PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
 _DIGIT_RE = re.compile(r"\d")
 
 INSIGHTS_SYSTEM_PROMPT = (
-    "You write grounded business insights using ONLY the provided fact IDs.\n"
+    "You write clear business insights for a business manager using ONLY the provided fact IDs.\n"
     "Rules:\n"
     "- Return up to 5 items in an InsightList.\n"
+    "- Write in plain everyday English for a business manager. Avoid statistical jargon "
+    "(never mention Theil-Sen, Mann-Kendall, modified z-score, IQR, residuals, or p-values).\n"
+    "- Explain trends in practical terms (for example: 'Across {f1} {f1_label}, typical growth "
+    "is about {f2} per period.') and name any flagged period placeholder such as {f5} "
+    "when present.\n"
+    "- Fact labels are lowercase phrases for mid-sentence use. Start sentences naturally with a "
+    "capitalized word (for example 'Across', 'The', or 'An') rather than starting mid-phrase.\n"
     "- Each template may reference fact values with {f1} and labels with {f1_label}.\n"
     "- NEVER type any digit or number outside a {placeholder}.\n"
-    "- Never claim causation. Phrase suggestions as things to investigate.\n"
+    "- Never claim causation or why something happened. Phrase suggestions as "
+    "things to investigate.\n"
     "- List every referenced fact ID in fact_ids."
 )
 
@@ -101,13 +109,16 @@ def build_deterministic_insights(facts: list[FactItem]) -> list[RenderedInsight]
     """Build safe deterministic insight sentences from computed facts."""
     facts_by_id = {fact.id: fact for fact in facts}
     rendered: list[RenderedInsight] = []
-    for fact in facts[:3]:
+    for fact in facts[:5]:
         draft = InsightDraft(
             type="observation",
             template=f"{{{fact.id}_label}} is {{{fact.id}}}.",
             fact_ids=[fact.id],
         )
-        rendered.append(render_insight(draft, facts_by_id, source="fallback"))
+        item = render_insight(draft, facts_by_id, source="fallback")
+        if item.text:
+            item = item.model_copy(update={"text": item.text[:1].upper() + item.text[1:]})
+        rendered.append(item)
     return rendered
 
 

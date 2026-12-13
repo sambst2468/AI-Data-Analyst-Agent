@@ -16,6 +16,13 @@ def _humanize_column(col_name: str) -> str:
     return " ".join(part for part in col_name.strip().split("_") if part).lower() or col_name
 
 
+def format_p_value(p_value: float) -> str:
+    """Format a p-value without ever rounding values below 0.001 to 0."""
+    if p_value < 0.001:
+        return "< 0.001"
+    return f"{p_value:.3f}".rstrip("0").rstrip(".")
+
+
 def _infer_fact_format(
     col_name: str,
     value: Any,
@@ -55,6 +62,8 @@ def _find_sample_size(columns: list[str], row: list[Any]) -> int | None:
 def format_fact_value(fact: FactItem) -> str:
     """Format a grounded FactItem value for deterministic insight rendering."""
     val = fact.value
+    if fact.format == "p_value" and _is_numeric(val):
+        return format_p_value(float(val))
     if fact.format == "percent" and _is_numeric(val):
         return f"{float(val):.1f}%"
     if fact.format == "integer" and _is_numeric(val):
@@ -74,14 +83,14 @@ def build_facts_from_query(
     rows: list[list[Any]],
     pii_columns: set[str],
 ) -> list[FactItem]:
-    """Extract up to 6 grounded FactItems from query results without exposing PII."""
+    """Extract up to 5 grounded FactItems from query results without exposing PII."""
     if not columns or not rows:
         return []
 
     facts: list[FactItem] = []
     safe_cols = [col for col in columns if col not in pii_columns]
     if not safe_cols:
-        return [FactItem(id="f1", label="Returned rows", value=len(rows), format="integer")]
+        return [FactItem(id="f1", label="returned rows", value=len(rows), format="integer")]
 
     if len(rows) == 1 and len(columns) == 1:
         col = columns[0]
@@ -110,7 +119,7 @@ def build_facts_from_query(
                 break
 
     if metric_idx is None:
-        return [FactItem(id="f1", label="Returned rows", value=len(rows), format="integer")]
+        return [FactItem(id="f1", label="returned rows", value=len(rows), format="integer")]
 
     metric_col = columns[metric_idx]
     metric_label = _humanize_column(metric_col)
@@ -140,11 +149,11 @@ def build_facts_from_query(
 def build_facts_from_profile(profile: DatasetProfile) -> list[FactItem]:
     """Extract grounded FactItems from a dataset profile for summary intent."""
     facts = [
-        FactItem(id="f1", label="Row count", value=profile.rows, format="integer"),
-        FactItem(id="f2", label="Column count", value=profile.cols, format="integer"),
+        FactItem(id="f1", label="row count", value=profile.rows, format="integer"),
+        FactItem(id="f2", label="column count", value=profile.cols, format="integer"),
         FactItem(
             id="f3",
-            label="Exact duplicate rows",
+            label="exact duplicate rows",
             value=profile.duplicate_rows,
             format="integer",
         ),
@@ -154,7 +163,7 @@ def build_facts_from_profile(profile: DatasetProfile) -> list[FactItem]:
             facts.append(
                 FactItem(
                     id=f"f{len(facts) + 1}",
-                    label=f"Mean {_humanize_column(col.name)}",
+                    label=f"average {_humanize_column(col.name)}",
                     value=round(col.mean, 2),
                     format="number",
                 )
@@ -162,29 +171,87 @@ def build_facts_from_profile(profile: DatasetProfile) -> list[FactItem]:
     return facts
 
 
-def build_facts_from_anomalies(response: AnomaliesResponse) -> list[FactItem]:
+def build_facts_from_anomalies(
+    response: AnomaliesResponse,
+    *,
+    id_column: str | None = None,
+) -> list[FactItem]:
     """Extract grounded FactItems from anomaly detection output."""
     facts: list[FactItem] = []
     for res in response.results[:5]:
+        col_label = _humanize_column(res.column)
         facts.append(
             FactItem(
                 id=f"f{len(facts) + 1}",
-                label=f"Unusual values in {_humanize_column(res.column)}",
+                label=f"unusual values in {col_label}",
                 value=res.count,
                 format="integer",
             )
         )
+        lower = res.thresholds.get("lower")
+        upper = res.thresholds.get("upper")
+        if (
+            isinstance(lower, (int, float))
+            and not isinstance(lower, bool)
+            and isinstance(upper, (int, float))
+            and not isinstance(upper, bool)
+        ):
+            facts.append(
+                FactItem(
+                    id=f"f{len(facts) + 1}",
+                    label=f"normal {col_label} lower bound",
+                    value=round(float(lower), 2),
+                    format="number",
+                )
+            )
+            facts.append(
+                FactItem(
+                    id=f"f{len(facts) + 1}",
+                    label=f"normal {col_label} upper bound",
+                    value=round(float(upper), 2),
+                    format="number",
+                )
+            )
+        if res.flagged:
+            labels = [
+                redact_text(str(item.row[id_column]))
+                if id_column and id_column in item.row and item.row[id_column] is not None
+                else f"row {item.row_number}"
+                for item in res.flagged[:5]
+            ]
+            target_label = (
+                f"flagged {_humanize_column(id_column)} records" if id_column else "flagged rows"
+            )
+            facts.append(
+                FactItem(
+                    id=f"f{len(facts) + 1}",
+                    label=target_label,
+                    value=", ".join(labels),
+                    format="text",
+                )
+            )
     if not facts:
-        facts.append(FactItem(id="f1", label="Flagged unusual values", value=0, format="integer"))
-    return facts
+        facts.append(FactItem(id="f1", label="flagged unusual values", value=0, format="integer"))
+    return facts[:6]
 
 
-def build_facts_from_trends(response: TrendsResponse) -> list[FactItem]:
-    """Extract grounded FactItems from trend detection output."""
+def build_facts_from_trends(
+    response: TrendsResponse,
+    *,
+    metric_name: str | None = None,
+) -> list[FactItem]:
+    """Extract plain-language grounded FactItems from trend detection output."""
+    metric_label = _humanize_column(metric_name) if metric_name else "typical"
+    change_label = (
+        f"{metric_label} change per {response.aggregation}"
+        if metric_name
+        else f"typical change per {response.aggregation}"
+    )
+
     facts: list[FactItem] = [
         FactItem(
             id="f1",
-            label="Analyzed periods",
+            label="analyzed periods",
             value=len(response.points),
             format="integer",
         )
@@ -193,7 +260,7 @@ def build_facts_from_trends(response: TrendsResponse) -> list[FactItem]:
         facts.append(
             FactItem(
                 id="f2",
-                label="Theil-Sen slope",
+                label=change_label,
                 value=round(response.slope, 4),
                 format="number",
             )
@@ -202,17 +269,41 @@ def build_facts_from_trends(response: TrendsResponse) -> list[FactItem]:
         facts.append(
             FactItem(
                 id="f3",
-                label="Mann-Kendall p-value",
-                value=round(response.p_value, 6),
-                format="number",
+                label="trend significance p-value",
+                value=float(response.p_value),
+                format="p_value",
             )
         )
     facts.append(
         FactItem(
             id=f"f{len(facts) + 1}",
-            label="Time anomalies detected",
+            label="unusual periods detected",
             value=len(response.anomalies),
             format="integer",
         )
     )
+    if response.anomalies:
+        period_list = ", ".join(item.period for item in response.anomalies[:5])
+        facts.append(
+            FactItem(
+                id=f"f{len(facts) + 1}",
+                label="unusual period" if len(response.anomalies) == 1 else "unusual periods",
+                value=period_list,
+                format="text",
+            )
+        )
+        first = response.anomalies[0]
+        value_label = (
+            f"{_humanize_column(metric_name)} in {first.period}"
+            if metric_name
+            else f"value in {first.period}"
+        )
+        facts.append(
+            FactItem(
+                id=f"f{len(facts) + 1}",
+                label=value_label,
+                value=round(first.value, 4),
+                format="number",
+            )
+        )
     return facts

@@ -6,6 +6,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.analytics.anomalies import _compute_modified_z_scores, detect_anomalies
+from app.analytics.facts import (
+    build_facts_from_anomalies,
+    build_facts_from_profile,
+    build_facts_from_query,
+    build_facts_from_trends,
+    format_fact_value,
+)
 from app.analytics.insights import (
     generate_grounded_insights,
     render_insight,
@@ -343,3 +350,182 @@ def test_anomalies_and_trends_endpoint_validation_isolation_and_isolation_forest
     assert daily_trend.aggregation == "week"
     assert daily_trend.direction == "increasing"
     assert len(daily_trend.partial_periods) >= 1
+
+
+def test_fact_p_value_formatting_never_rounds_to_zero(tmp_path: Path) -> None:
+    tiny_p = FactItem(id="f1", label="trend significance p-value", value=1.5e-18, format="p_value")
+    small_p = FactItem(id="f2", label="trend significance p-value", value=0.0004, format="p_value")
+    borderline_p = FactItem(
+        id="f3", label="trend significance p-value", value=0.001, format="p_value"
+    )
+    modest_p = FactItem(id="f4", label="trend significance p-value", value=0.025, format="p_value")
+
+    assert format_fact_value(tiny_p) == "< 0.001"
+    assert format_fact_value(small_p) == "< 0.001"
+    assert format_fact_value(borderline_p) == "0.001"
+    assert format_fact_value(modest_p) == "0.025"
+
+    sales_bytes = (FIXTURES_DIR / "sales.csv").read_bytes()
+    cleaned_df, meta = clean_table(
+        RawTable(
+            headers=["date", "revenue"],
+            rows=[line.split(",") for line in sales_bytes.decode("utf-8").strip().splitlines()[1:]],
+        )
+    )
+    sales_prof = profile_dataframe(cleaned_df, meta.column_map)
+    trend = detect_trends(
+        cleaned_df,
+        sales_prof,
+        date_column="date",
+        value_column="revenue",
+        aggregation="month",
+    )
+    facts = build_facts_from_trends(trend, metric_name="revenue")
+    p_fact = next(item for item in facts if item.format == "p_value")
+    assert isinstance(p_fact.value, float)
+    assert 0.0 < p_fact.value < 0.001
+    assert format_fact_value(p_fact) == "< 0.001"
+
+
+def test_fact_labels_lowercase_plain_language_and_include_flagged_period_labels() -> None:
+    sales_bytes = (FIXTURES_DIR / "sales.csv").read_bytes()
+    lines = [line.split(",") for line in sales_bytes.decode("utf-8").strip().splitlines()[1:]]
+    cleaned_df, meta = clean_table(RawTable(headers=["date", "revenue"], rows=lines))
+    sales_prof = profile_dataframe(cleaned_df, meta.column_map)
+    trend = detect_trends(
+        cleaned_df,
+        sales_prof,
+        date_column="date",
+        value_column="revenue",
+        aggregation="month",
+    )
+    trend_facts = build_facts_from_trends(trend, metric_name="revenue")
+    for fact in trend_facts:
+        assert fact.label == fact.label.lower()
+        assert "theil-sen" not in fact.label
+        assert "mann-kendall" not in fact.label
+
+    period_facts = [item for item in trend_facts if item.value == "2025-06"]
+    assert len(period_facts) == 1
+    rendered = render_insight(
+        InsightDraft(
+            type="risk",
+            template="There was an unusual value in {" + period_facts[0].id + "}.",
+            fact_ids=[period_facts[0].id],
+        ),
+        {item.id: item for item in trend_facts},
+    )
+    assert "2025-06" in rendered.text
+
+    profile_facts = build_facts_from_profile(sales_prof)
+    for fact in profile_facts:
+        assert fact.label == fact.label.lower()
+
+    hr_lines = [
+        line.split(",")
+        for line in (FIXTURES_DIR / "hr.csv").read_bytes().decode("utf-8").strip().splitlines()[1:]
+    ]
+    hr_df, hr_meta = clean_table(
+        RawTable(headers=["employee_id", "department", "attrition", "salary"], rows=hr_lines)
+    )
+    hr_prof = profile_dataframe(hr_df, hr_meta.column_map)
+    anom = detect_anomalies(hr_df, hr_prof, columns=["salary"], method="iqr")
+    anom_facts = build_facts_from_anomalies(anom, id_column="employee_id")
+    for fact in anom_facts:
+        assert fact.label == fact.label.lower()
+
+    query_facts = build_facts_from_query(["total_salary"], [[50000]], set())
+    assert query_facts[0].label == "total salary"
+
+
+def test_ask_anomaly_intent_names_column_bounds_and_flagged_identifiers(tmp_path: Path) -> None:
+    from app.schemas.plan import AnalysisPlan
+
+    settings = Settings(
+        _env_file=None,
+        api_key="test-key",
+        data_dir=tmp_path / "data",
+        llm_provider="fake",
+        llm_model="fake-model",
+    )
+    app = create_app(settings=settings)
+    app.state.llm_provider = FakeLLM(
+        structured_responses=[AnalysisPlan(intent="anomaly", columns=["salary"])],
+        insight_responses=[
+            InsightList(
+                insights=[
+                    InsightDraft(
+                        type="risk",
+                        template="Found {f1} {f1_label} across {f4}.",
+                        fact_ids=["f1", "f4"],
+                    )
+                ]
+            )
+        ],
+    )
+    with TestClient(app) as client:
+        dataset_id = _upload_csv(client, "hr.csv")
+        resp = client.post(
+            f"/api/v1/datasets/{dataset_id}/ask",
+            headers=_headers(),
+            json={"question": "Are there any unusual salaries?"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "ok"
+        assert "salary" in body["text"]
+        assert "normal IQR range" in body["text"]
+        assert "employee_id" in body["text"]
+        for expected_id in ("E007", "E099", "E150"):
+            assert expected_id in body["text"]
+        id_idx = body["columns"].index("identifier")
+        assert [row[id_idx] for row in body["rows"]] == ["E007", "E099", "E150"]
+
+        from app.agent.orchestrator import _build_anomaly_answer_text, _pick_identifier_column
+        from app.schemas.analytics import AnomaliesResponse, ColumnAnomalyResult, FlaggedAnomaly
+
+        assert (
+            _pick_identifier_column(
+                profile_dataframe(pd.DataFrame({"val": [1, 2]}), {"val": "val"}),
+                {"val"},
+            )
+            is None
+        )
+        empty_iqr = AnomaliesResponse(
+            method="iqr",
+            results=[
+                ColumnAnomalyResult(
+                    column="score",
+                    thresholds={"lower": 10.0, "upper": 50.0, "iqr": 10.0},
+                    count=0,
+                    flagged=[],
+                )
+            ],
+        )
+        assert (
+            _build_anomaly_answer_text(empty_iqr, None)
+        ) == "No unusual values detected in score (normal IQR range 10 to 50)."
+        assert (
+            _build_anomaly_answer_text(AnomaliesResponse(method="iqr", results=[]), None)
+        ) == "No unusual values detected in eligible numeric columns."
+        no_id_anom = AnomaliesResponse(
+            method="iqr",
+            results=[
+                ColumnAnomalyResult(
+                    column="score",
+                    thresholds={"lower": 10.5, "upper": 50.5, "iqr": 10.0},
+                    count=1,
+                    flagged=[
+                        FlaggedAnomaly(
+                            row_number=4,
+                            value=99.5,
+                            reason="outside",
+                            row={"score": 99.5},
+                        )
+                    ],
+                )
+            ],
+        )
+        no_id_text = _build_anomaly_answer_text(no_id_anom, None)
+        assert "normal IQR range 10.5 to 50.5" in no_id_text
+        assert "row 4=99.5" in no_id_text

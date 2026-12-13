@@ -94,7 +94,7 @@ class FactItem(BaseModel):
     id: str
     label: str
     value: float | int | str
-    format: Literal["number", "percent", "currency", "integer", "text"] = "number"
+    format: Literal["number", "percent", "currency", "integer", "text", "p_value"] = "number"
     n: int | None = None
 
 
