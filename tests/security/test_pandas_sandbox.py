@@ -1,5 +1,7 @@
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -98,20 +100,16 @@ def test_P07_eval_exec_getattr_globals_rejected(snippet: str) -> None:
         validate_pandas(snippet)
 
 
-def test_P08_memory_heavy_and_slow_expressions_contained() -> None:
-    large_df = pd.DataFrame({"id": list(range(3000)), "val": list(range(3000))})
-
-    slow_code = (
-        "crossed = df.merge(df, how='cross')\nresult = crossed.sort_values('id_x', ascending=False)"
-    )
-    with pytest.raises(GatewayTimeoutError) as timeout_exc:
-        execute_pandas(slow_code, df=large_df, timeout_s=0.35, memory_limit_mb=512)
-    assert timeout_exc.value.code == "QUERY_TIMEOUT"
-
-    memory_code = "result = np.arange(200000000)"
+def test_P08a_memory_heavy_expression_returns_memory_limit_exceeded() -> None:
+    memory_code = "result = np.arange(400000000)"
     with pytest.raises(BadRequestError) as mem_exc:
-        execute_pandas(memory_code, df=pd.DataFrame({"a": [1]}), timeout_s=10, memory_limit_mb=512)
-    assert mem_exc.value.code == "PANDAS_EXECUTION_ERROR"
+        execute_pandas(
+            memory_code,
+            df=pd.DataFrame({"a": [1]}),
+            timeout_s=10,
+            memory_limit_mb=1024,
+        )
+    assert mem_exc.value.code == "MEMORY_LIMIT_EXCEEDED"
 
     healthy = execute_pandas(
         "result = df.groupby('department')['salary'].mean().reset_index()",
@@ -119,6 +117,40 @@ def test_P08_memory_heavy_and_slow_expressions_contained() -> None:
         timeout_s=10,
     )
     assert healthy.row_count == 4
+
+
+def test_P08b_slow_expression_times_out() -> None:
+    slow_code = "result = sum(range(150000000))"
+    with pytest.raises(GatewayTimeoutError) as timeout_exc:
+        execute_pandas(
+            slow_code,
+            df=pd.DataFrame({"a": [1]}),
+            timeout_s=0.35,
+            memory_limit_mb=4096,
+        )
+    assert timeout_exc.value.code == "QUERY_TIMEOUT"
+
+    healthy = execute_pandas(
+        "result = df.groupby('department')['salary'].mean().reset_index()",
+        df=_load_hr_df(),
+        timeout_s=10,
+    )
+    assert healthy.row_count == 4
+
+
+def test_pandas_default_memory_limit_handles_200k_by_20_groupby() -> None:
+    row_count = 200000
+    data: dict[str, Any] = {f"metric_{idx}": np.arange(row_count, dtype=float) for idx in range(19)}
+    data["grp"] = [f"G{idx % 10}" for idx in range(row_count)]
+    big_df = pd.DataFrame(data)
+
+    res = execute_pandas(
+        "result = df.groupby('grp').mean().reset_index()",
+        df=big_df,
+        timeout_s=10,
+    )
+    assert res.row_count == 10
+    assert len(res.columns) == 20
 
 
 def test_P09_valid_groupby_runs_in_spawned_worker(tmp_path: Path) -> None:
@@ -196,6 +228,9 @@ def test_pandas_worker_clears_environment_variables(monkeypatch: pytest.MonkeyPa
     process.start()
     child_conn.close()
     start_event.set()
+    assert parent_conn.poll(5.0)
+    ready = parent_conn.recv()
+    assert ready == {"ready": True}
     assert parent_conn.poll(5.0)
     payload = parent_conn.recv()
     process.join(timeout=2.0)

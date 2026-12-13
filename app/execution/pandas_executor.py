@@ -17,7 +17,8 @@ from app.execution.worker import run_pandas_worker
 logger = logging.getLogger("app.execution")
 
 _DEFAULT_MAX_OUTPUT_ROWS = 1000
-_DEFAULT_MEMORY_LIMIT_MB = 512
+_DEFAULT_MEMORY_LIMIT_MB = 2048
+_STARTUP_TIMEOUT_S = 30.0
 _job_limit_warned = False
 
 _JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x100
@@ -206,6 +207,32 @@ def execute_pandas(
         job_handle = _attach_windows_job_limit(process.pid, memory_limit_mb)
         start_event.set()
 
+        startup_wait_s = max(float(timeout_s), _STARTUP_TIMEOUT_S)
+        if not parent_conn.poll(startup_wait_s):
+            process.kill()
+            process.join(timeout=2.0)
+            raise GatewayTimeoutError(
+                f"Pandas worker startup exceeded {startup_wait_s}s timeout.",
+                code="QUERY_TIMEOUT",
+            )
+
+        try:
+            ready_msg: dict[str, Any] = parent_conn.recv()
+        except EOFError as exc:
+            process.join(timeout=2.0)
+            raise BadRequestError(
+                "Pandas worker terminated due to memory limit during startup.",
+                code="MEMORY_LIMIT_EXCEEDED",
+            ) from exc
+
+        if not ready_msg.get("ready"):
+            process.join(timeout=2.0)
+            error_code = str(ready_msg.get("error_code") or "PANDAS_EXECUTION_ERROR")
+            raise BadRequestError(
+                str(ready_msg.get("error") or "Pandas worker failed during startup."),
+                code=error_code,
+            )
+
         if not parent_conn.poll(timeout_s):
             process.kill()
             process.join(timeout=2.0)
@@ -219,15 +246,16 @@ def execute_pandas(
         except EOFError as exc:
             process.join(timeout=2.0)
             raise BadRequestError(
-                "Pandas worker terminated unexpectedly (memory or runtime limit).",
-                code="PANDAS_EXECUTION_ERROR",
+                "Pandas worker terminated due to memory limit.",
+                code="MEMORY_LIMIT_EXCEEDED",
             ) from exc
 
         process.join(timeout=2.0)
         if not payload.get("ok"):
+            error_code = str(payload.get("error_code") or "PANDAS_EXECUTION_ERROR")
             raise BadRequestError(
                 f"Pandas execution failed: {payload.get('error', 'unknown error')}",
-                code="PANDAS_EXECUTION_ERROR",
+                code=error_code,
             )
 
         rows: list[list[Any]] = payload["rows"]

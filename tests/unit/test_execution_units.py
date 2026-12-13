@@ -89,7 +89,10 @@ def test_worker_direct_execution_paths(monkeypatch: pytest.MonkeyPatch) -> None:
         cast(Connection, conn),
     )
     assert conn.closed is True
-    assert conn.sent == [{"ok": True, "columns": ["result"], "rows": [[30]], "truncated": False}]
+    assert conn.sent == [
+        {"ready": True},
+        {"ok": True, "columns": ["result"], "rows": [[30]], "truncated": False},
+    ]
     assert isolated_env == {}
     assert applied_limits == [512]
 
@@ -104,8 +107,9 @@ def test_worker_direct_execution_paths(monkeypatch: pytest.MonkeyPatch) -> None:
         cast(Connection, err_conn),
     )
     assert err_conn.closed is True
-    assert err_conn.sent[0]["ok"] is False
-    assert "ZeroDivisionError" in err_conn.sent[0]["error"]
+    assert err_conn.sent[0] == {"ready": True}
+    assert err_conn.sent[1]["ok"] is False
+    assert "ZeroDivisionError" in err_conn.sent[1]["error"]
 
     missing_conn = _DummyConn()
     run_pandas_worker(
@@ -360,10 +364,15 @@ def test_pandas_executor_handles_worker_eof_error(monkeypatch: pytest.MonkeyPatc
     from app.execution import pandas_executor
 
     class _EofConn:
+        def __init__(self, responses: list[dict[str, Any]]) -> None:
+            self._responses = responses
+
         def poll(self, _timeout: float) -> bool:
             return True
 
         def recv(self) -> dict[str, Any]:
+            if self._responses:
+                return self._responses.pop(0)
             raise EOFError
 
         def close(self) -> None:
@@ -393,8 +402,85 @@ def test_pandas_executor_handles_worker_eof_error(monkeypatch: pytest.MonkeyPatc
             pass
 
     class _FakeCtx:
+        def __init__(self, responses: list[dict[str, Any]]) -> None:
+            self._responses = responses
+
         def Pipe(self, duplex: bool = False) -> tuple[_EofConn, _ChildConn]:
-            return _EofConn(), _ChildConn()
+            return _EofConn(list(self._responses)), _ChildConn()
+
+        def Event(self) -> _FakeEvent:
+            return _FakeEvent()
+
+        def Process(self, target: Any, args: Any) -> _FakeProcess:
+            return _FakeProcess()
+
+    monkeypatch.setattr(pandas_executor, "_attach_windows_job_limit", lambda _p, _m: None)
+
+    monkeypatch.setattr(pandas_executor.mp, "get_context", lambda _mode: _FakeCtx([]))
+    with pytest.raises(BadRequestError) as startup_eof:
+        execute_pandas("result = df", df=pd.DataFrame({"a": [1]}))
+    assert startup_eof.value.code == "MEMORY_LIMIT_EXCEEDED"
+
+    monkeypatch.setattr(
+        pandas_executor.mp,
+        "get_context",
+        lambda _mode: _FakeCtx([{"ready": True}]),
+    )
+    with pytest.raises(BadRequestError) as exec_eof:
+        execute_pandas("result = df", df=pd.DataFrame({"a": [1]}))
+    assert exec_eof.value.code == "MEMORY_LIMIT_EXCEEDED"
+
+
+def test_pandas_executor_timeout_starts_after_worker_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.execution import pandas_executor
+
+    poll_timeouts: list[float] = []
+
+    class _ReadyConn:
+        def __init__(self) -> None:
+            self._messages = [
+                {"ready": True},
+                {"ok": True, "columns": ["result"], "rows": [[1]], "truncated": False},
+            ]
+
+        def poll(self, timeout: float) -> bool:
+            poll_timeouts.append(timeout)
+            return True
+
+        def recv(self) -> dict[str, Any]:
+            return self._messages.pop(0)
+
+        def close(self) -> None:
+            pass
+
+    class _ChildConn:
+        def close(self) -> None:
+            pass
+
+    class _FakeProcess:
+        pid = 9999
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout: float | None = None) -> None:
+            pass
+
+        def is_alive(self) -> bool:
+            return False
+
+        def kill(self) -> None:
+            pass
+
+    class _FakeEvent:
+        def set(self) -> None:
+            pass
+
+    class _FakeCtx:
+        def Pipe(self, duplex: bool = False) -> tuple[_ReadyConn, _ChildConn]:
+            return _ReadyConn(), _ChildConn()
 
         def Event(self) -> _FakeEvent:
             return _FakeEvent()
@@ -405,6 +491,6 @@ def test_pandas_executor_handles_worker_eof_error(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(pandas_executor.mp, "get_context", lambda _mode: _FakeCtx())
     monkeypatch.setattr(pandas_executor, "_attach_windows_job_limit", lambda _p, _m: None)
 
-    with pytest.raises(BadRequestError) as exc_info:
-        execute_pandas("result = df", df=pd.DataFrame({"a": [1]}))
-    assert exc_info.value.code == "PANDAS_EXECUTION_ERROR"
+    res = execute_pandas("result = 1", df=pd.DataFrame({"a": [1]}), timeout_s=0.2)
+    assert res.rows == [[1]]
+    assert poll_timeouts == [30.0, 0.2]

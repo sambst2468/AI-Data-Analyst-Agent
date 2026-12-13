@@ -152,6 +152,8 @@ def run_pandas_worker(
             raise ValueError("No input DataFrame provided.")
 
         compiled = compile(code, "<pandas_sandbox>", "exec")
+        conn.send({"ready": True})
+
         exec_globals: dict[str, Any] = {
             "__builtins__": _SAFE_BUILTINS,
             "pd": pd,
@@ -170,8 +172,25 @@ def run_pandas_worker(
                 "truncated": truncated,
             }
         )
+    except MemoryError as exc:
+        with contextlib.suppress(OSError):
+            conn.send(
+                {
+                    "ok": False,
+                    "error_code": "MEMORY_LIMIT_EXCEEDED",
+                    "error": (
+                        f"Pandas execution exceeded memory limit ({memory_limit_mb} MB): {exc}"
+                    ),
+                }
+            )
     except Exception as exc:
         with contextlib.suppress(OSError):
-            conn.send({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            conn.send(
+                {
+                    "ok": False,
+                    "error_code": "PANDAS_EXECUTION_ERROR",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
     finally:
         conn.close()
