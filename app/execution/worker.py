@@ -1,5 +1,6 @@
 import contextlib
 import math
+import multiprocessing as mp
 import os
 import pickle
 import sys
@@ -39,6 +40,10 @@ _SAFE_BUILTINS: dict[str, Any] = {
 }
 
 
+def _is_child_process() -> bool:
+    return mp.current_process().name != "MainProcess"
+
+
 def _apply_posix_memory_limit(memory_limit_mb: int) -> None:
     if sys.platform == "win32":
         return
@@ -46,7 +51,9 @@ def _apply_posix_memory_limit(memory_limit_mb: int) -> None:
         import resource
 
         limit_bytes = memory_limit_mb * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
+        _soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        target_soft = limit_bytes if hard == resource.RLIM_INFINITY else min(limit_bytes, hard)
+        resource.setrlimit(resource.RLIMIT_AS, (target_soft, hard))
     except (ImportError, AttributeError, ValueError, OSError):
         pass
 
@@ -125,6 +132,9 @@ def run_pandas_worker(
     conn: Connection,
 ) -> None:
     """Execute validated Pandas code in an isolated spawned worker process."""
+    if not _is_child_process():
+        raise RuntimeError("run_pandas_worker must execute inside a spawned child process.")
+
     try:
         os.environ.clear()
         start_event.wait(timeout=5.0)

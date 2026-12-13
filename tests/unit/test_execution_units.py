@@ -1,7 +1,10 @@
+import os
+import subprocess
+import sys
 from datetime import date, datetime
 from multiprocessing.connection import Connection
 from multiprocessing.synchronize import Event
-from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import numpy as np
@@ -9,11 +12,13 @@ import pandas as pd
 import pytest
 
 from app.errors import BadRequestError
+from app.execution import worker
 from app.execution.models import CodeValidationError
 from app.execution.pandas_executor import execute_pandas
 from app.execution.pandas_validator import validate_pandas
 from app.execution.sql_validator import validate_sql
 from app.execution.worker import _normalize_result, _to_json_safe, run_pandas_worker
+from tests.conftest import assert_process_invariants, get_process_rlimit_as
 
 
 class _DummyEvent:
@@ -63,44 +68,61 @@ def test_worker_normalization_and_json_safety() -> None:
     assert _normalize_result(42, max_rows=10) == (["result"], [[42]], False)
 
 
-def test_worker_direct_execution_paths(tmp_path: Path) -> None:
-    import os
+def test_worker_direct_execution_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     import pickle
+
+    isolated_env = {"WORKER_SECRET_TEST": "hidden"}
+    applied_limits: list[int] = []
+    monkeypatch.setattr(worker, "_is_child_process", lambda: True)
+    monkeypatch.setattr(worker.os, "environ", isolated_env)
+    monkeypatch.setattr(worker, "_apply_posix_memory_limit", lambda mb: applied_limits.append(mb))
 
     conn = _DummyConn()
     df_bytes = pickle.dumps(pd.DataFrame({"dept": ["Sales", "HR"], "val": [10, 20]}))
-    os.environ["WORKER_SECRET_TEST"] = "hidden"
-    try:
-        run_pandas_worker(
-            "result = df['val'].sum()",
-            df_bytes,
-            None,
-            1000,
-            512,
-            cast(Event, _DummyEvent()),
-            cast(Connection, conn),
-        )
-        assert conn.closed is True
-        assert conn.sent == [
-            {"ok": True, "columns": ["result"], "rows": [[30]], "truncated": False}
-        ]
-        assert "WORKER_SECRET_TEST" not in os.environ
+    run_pandas_worker(
+        "result = df['val'].sum()",
+        df_bytes,
+        None,
+        1000,
+        512,
+        cast(Event, _DummyEvent()),
+        cast(Connection, conn),
+    )
+    assert conn.closed is True
+    assert conn.sent == [{"ok": True, "columns": ["result"], "rows": [[30]], "truncated": False}]
+    assert isolated_env == {}
+    assert applied_limits == [512]
 
-        err_conn = _DummyConn()
-        run_pandas_worker(
-            "result = 1 / 0",
-            df_bytes,
-            None,
-            1000,
-            512,
-            cast(Event, _DummyEvent()),
-            cast(Connection, err_conn),
-        )
-        assert err_conn.closed is True
-        assert err_conn.sent[0]["ok"] is False
-        assert "ZeroDivisionError" in err_conn.sent[0]["error"]
+    err_conn = _DummyConn()
+    run_pandas_worker(
+        "result = 1 / 0",
+        df_bytes,
+        None,
+        1000,
+        512,
+        cast(Event, _DummyEvent()),
+        cast(Connection, err_conn),
+    )
+    assert err_conn.closed is True
+    assert err_conn.sent[0]["ok"] is False
+    assert "ZeroDivisionError" in err_conn.sent[0]["error"]
 
-        missing_conn = _DummyConn()
+    missing_conn = _DummyConn()
+    run_pandas_worker(
+        "result = 1",
+        None,
+        None,
+        1000,
+        512,
+        cast(Event, _DummyEvent()),
+        cast(Connection, missing_conn),
+    )
+    assert missing_conn.sent[0]["ok"] is False
+
+
+def test_run_pandas_worker_refuses_main_process_without_spawn() -> None:
+    conn = _DummyConn()
+    with pytest.raises(RuntimeError, match="spawned child process"):
         run_pandas_worker(
             "result = 1",
             None,
@@ -108,11 +130,92 @@ def test_worker_direct_execution_paths(tmp_path: Path) -> None:
             1000,
             512,
             cast(Event, _DummyEvent()),
-            cast(Connection, missing_conn),
+            cast(Connection, conn),
         )
-        assert missing_conn.sent[0]["ok"] is False
-    finally:
-        os.environ.pop("WORKER_SECRET_TEST", None)
+
+
+def test_apply_posix_memory_limit_mocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorded: list[tuple[int, tuple[int, int]]] = []
+
+    class _FakeResource:
+        RLIMIT_AS = 9
+        RLIM_INFINITY = -1
+
+        def getrlimit(self, _res: int) -> tuple[int, int]:
+            return (-1, -1)
+
+        def setrlimit(self, res: int, limits: tuple[int, int]) -> None:
+            recorded.append((res, limits))
+
+    monkeypatch.setattr(worker.sys, "platform", "linux")
+    monkeypatch.setitem(sys.modules, "resource", _FakeResource())
+    worker._apply_posix_memory_limit(512)
+    assert recorded == [(9, (512 * 1024 * 1024, -1))]
+
+
+def test_posix_memory_limit_applied_in_child_not_parent() -> None:
+    parent_rlimit_before = get_process_rlimit_as()
+    parent_env_before = dict(os.environ)
+
+    if sys.platform != "win32":
+        script = (
+            "import resource; "
+            "from app.execution.worker import _apply_posix_memory_limit; "
+            "before = resource.getrlimit(resource.RLIMIT_AS); "
+            "_apply_posix_memory_limit(512); "
+            "after = resource.getrlimit(resource.RLIMIT_AS); "
+            "print(f'{before[0]},{after[0]},{after[1]}')"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        _before_soft, after_soft, after_hard = (
+            int(part) for part in completed.stdout.strip().splitlines()[-1].split(",")
+        )
+        expected = 512 * 1024 * 1024 if after_hard == -1 else min(512 * 1024 * 1024, after_hard)
+        assert after_soft == expected
+    else:
+        script = (
+            "import sys, types; "
+            "from app.execution import worker; "
+            "calls = []; "
+            "fake_res = types.SimpleNamespace("
+            "RLIMIT_AS=9, RLIM_INFINITY=-1, "
+            "getrlimit=lambda _r: (-1, -1), "
+            "setrlimit=lambda r, lim: calls.append((r, lim))"
+            "); "
+            "sys.modules['resource'] = fake_res; "
+            "worker.sys.platform = 'linux'; "
+            "worker._apply_posix_memory_limit(512); "
+            "print(calls[0][1][0])"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert int(completed.stdout.strip().splitlines()[-1]) == 512 * 1024 * 1024
+
+    assert get_process_rlimit_as() == parent_rlimit_before
+    assert dict(os.environ) == parent_env_before
+
+
+def test_process_invariant_checker_detects_env_and_rlimit_drift() -> None:
+    env = {"A": "1"}
+    with pytest.raises(AssertionError, match="os.environ mutated"):
+        assert_process_invariants(env, None, env_after={}, rlimit_after=None)
+
+    with pytest.raises(AssertionError, match="RLIMIT_AS mutated"):
+        assert_process_invariants(
+            env,
+            (-1, -1),
+            env_after=env,
+            rlimit_after=(512 * 1024 * 1024, -1),
+        )
 
 
 def test_pandas_validator_and_executor_edge_cases() -> None:
@@ -211,23 +314,43 @@ def test_windows_job_limit_failure_logs_warning_once_and_eof_handled(
         def CloseHandle(self, _h: int) -> int:
             return 1
 
+    monkeypatch.setattr(pandas_executor.sys, "platform", "win32")
+    monkeypatch.setattr(pandas_executor, "_job_limit_warned", False)
+    monkeypatch.setattr(ctypes, "windll", None, raising=False)
+    assert pandas_executor.check_windows_job_support() is False
+    assert pandas_executor._attach_windows_job_limit(1234, 512) is None
+
     monkeypatch.setattr(pandas_executor, "_job_limit_warned", False)
     fake_k32 = _FakeKernel32(create_ok=0)
-    monkeypatch.setattr(ctypes.windll, "kernel32", fake_k32)
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        SimpleNamespace(kernel32=fake_k32),
+        raising=False,
+    )
 
     with caplog.at_level(logging.WARNING, logger="app.execution"):
+        caplog.clear()
         assert pandas_executor.check_windows_job_support() is False
         assert pandas_executor._attach_windows_job_limit(1234, 512) is None
         assert len(caplog.records) == 1
 
     monkeypatch.setattr(pandas_executor, "_job_limit_warned", False)
-    monkeypatch.setattr(ctypes.windll, "kernel32", _FakeKernel32(create_ok=10, set_ok=0))
+    monkeypatch.setattr(
+        ctypes,
+        "windll",
+        SimpleNamespace(kernel32=_FakeKernel32(create_ok=10, set_ok=0)),
+        raising=False,
+    )
     assert pandas_executor.check_windows_job_support() is False
     assert pandas_executor._attach_windows_job_limit(1234, 512) is None
 
     monkeypatch.setattr(pandas_executor, "_job_limit_warned", False)
     monkeypatch.setattr(
-        ctypes.windll, "kernel32", _FakeKernel32(create_ok=10, set_ok=1, assign_ok=0)
+        ctypes,
+        "windll",
+        SimpleNamespace(kernel32=_FakeKernel32(create_ok=10, set_ok=1, assign_ok=0)),
+        raising=False,
     )
     assert pandas_executor._attach_windows_job_limit(1234, 512) is None
     assert pandas_executor._attach_windows_job_limit(None, 512) is None

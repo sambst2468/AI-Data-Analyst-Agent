@@ -169,39 +169,37 @@ def test_pandas_extra_unicode_lookalikes_and_disabled_engine() -> None:
     assert disabled_exc.value.code == "PANDAS_DISABLED"
 
 
-def test_pandas_worker_clears_environment_variables() -> None:
+def test_pandas_worker_clears_environment_variables(monkeypatch: pytest.MonkeyPatch) -> None:
     import multiprocessing as mp
     import os
     import pickle
 
     from app.execution.worker import run_pandas_worker
 
-    os.environ["TEST_SENSITIVE_TOKEN"] = "must-not-leak"
-    try:
-        ctx = mp.get_context("spawn")
-        parent_conn, child_conn = ctx.Pipe(duplex=False)
-        start_event = ctx.Event()
-        df_bytes = pickle.dumps(pd.DataFrame({"x": [1, 2]}))
-        process = ctx.Process(
-            target=run_pandas_worker,
-            args=(
-                "result = len(df)",
-                df_bytes,
-                None,
-                1000,
-                512,
-                start_event,
-                child_conn,
-            ),
-        )
-        process.start()
-        child_conn.close()
-        start_event.set()
-        assert parent_conn.poll(5.0)
-        payload = parent_conn.recv()
-        process.join(timeout=2.0)
-        parent_conn.close()
-        assert payload["ok"] is True
-        assert payload["rows"] == [[2]]
-    finally:
-        os.environ.pop("TEST_SENSITIVE_TOKEN", None)
+    monkeypatch.setenv("TEST_SENSITIVE_TOKEN", "must-not-leak")
+    ctx = mp.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe(duplex=False)
+    start_event = ctx.Event()
+    df_bytes = pickle.dumps(pd.DataFrame({"x": [1, 2]}))
+    process = ctx.Process(
+        target=run_pandas_worker,
+        args=(
+            "result = len(df)",
+            df_bytes,
+            None,
+            1000,
+            512,
+            start_event,
+            child_conn,
+        ),
+    )
+    process.start()
+    child_conn.close()
+    start_event.set()
+    assert parent_conn.poll(5.0)
+    payload = parent_conn.recv()
+    process.join(timeout=2.0)
+    parent_conn.close()
+    assert payload["ok"] is True
+    assert payload["rows"] == [[2]]
+    assert os.environ.get("TEST_SENSITIVE_TOKEN") == "must-not-leak"

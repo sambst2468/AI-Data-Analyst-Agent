@@ -62,6 +62,13 @@ class _JobObjectExtendedLimitInformation(ctypes.Structure):
     ]
 
 
+def _get_kernel32() -> Any | None:
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    return getattr(windll, "kernel32", None)
+
+
 def _warn_job_limit_once(message: str) -> None:
     global _job_limit_warned
     if not _job_limit_warned:
@@ -73,7 +80,10 @@ def check_windows_job_support(memory_limit_mb: int = _DEFAULT_MEMORY_LIMIT_MB) -
     """Verify Windows Job Object memory limits can be configured, warning once if unavailable."""
     if sys.platform != "win32":
         return True
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _get_kernel32()
+    if kernel32 is None:
+        _warn_job_limit_once("Windows kernel32 unavailable; Pandas memory limit inactive.")
+        return False
     job_handle: int = kernel32.CreateJobObjectW(None, None)
     if not job_handle:
         _warn_job_limit_once("Windows Job Object creation failed; Pandas memory limit inactive.")
@@ -101,7 +111,10 @@ def check_windows_job_support(memory_limit_mb: int = _DEFAULT_MEMORY_LIMIT_MB) -
 def _attach_windows_job_limit(pid: int | None, memory_limit_mb: int) -> int | None:
     if sys.platform != "win32" or pid is None:
         return None
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _get_kernel32()
+    if kernel32 is None:
+        _warn_job_limit_once("Windows kernel32 unavailable; Pandas memory limit inactive.")
+        return None
     job_handle: int = kernel32.CreateJobObjectW(None, None)
     if not job_handle:
         _warn_job_limit_once("Windows Job Object creation failed; Pandas memory limit inactive.")
@@ -140,7 +153,9 @@ def _attach_windows_job_limit(pid: int | None, memory_limit_mb: int) -> int | No
 
 def _close_windows_job(job_handle: int | None) -> None:
     if sys.platform == "win32" and job_handle:
-        ctypes.windll.kernel32.CloseHandle(job_handle)
+        kernel32 = _get_kernel32()
+        if kernel32 is not None:
+            kernel32.CloseHandle(job_handle)
 
 
 def execute_pandas(
