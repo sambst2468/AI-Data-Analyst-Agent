@@ -1,0 +1,319 @@
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
+
+from app.agent.orchestrator import _validate_plan_columns, build_deterministic_answer_text
+from app.api.dependencies import get_db_engine, get_llm_provider
+from app.config import Settings
+from app.errors import UpstreamLLMError
+from app.execution.models import CodeValidationError
+from app.llm.base import RetryableProviderError, run_with_retries
+from app.llm.fake import FakeLLM
+from app.llm.gemini import GeminiProvider
+from app.llm.openai_compat import OpenAICompatProvider
+from app.main import create_app
+from app.schemas.plan import AnalysisPlan
+
+FIXTURES_DIR = Path(__file__).resolve().parent.parent / "fixtures"
+
+
+def _headers(session_id: str = "sess-p4") -> dict[str, str]:
+    return {"X-API-Key": "test-key", "X-Session-ID": session_id}
+
+
+def test_deterministic_answer_text_rules() -> None:
+    assert (
+        build_deterministic_answer_text(["average_salary"], [[66085]]) == "Average salary is 66085."
+    )
+    assert (
+        build_deterministic_answer_text(["attrition_rate"], [[0.17]]) == "Attrition rate is 17.0%."
+    )
+    assert (
+        build_deterministic_answer_text(
+            ["department", "headcount", "leavers", "attrition_rate"],
+            [
+                ["Sales", 40, 12, 0.3],
+                ["Engineering", 100, 15, 0.15],
+            ],
+            code=(
+                "SELECT department, COUNT(*) AS headcount FROM data "
+                "GROUP BY department ORDER BY attrition_rate DESC"
+            ),
+        )
+        == "Sales has the highest attrition rate at 30.0% (12 of 40)."
+    )
+    assert (
+        build_deterministic_answer_text(
+            ["department", "avg_salary"],
+            [["Engineering", 70000], ["Sales", 60000]],
+            code="SELECT department, AVG(salary) AS avg_salary FROM data GROUP BY department",
+        )
+        == "Engineering has the highest avg salary at 70000."
+    )
+    assert (
+        build_deterministic_answer_text(
+            ["employee_id", "department", "attrition", "salary"],
+            [["E001", "Sales", "Yes", 50000], ["E002", "Sales", "No", 51000]],
+            code="SELECT * FROM data",
+        )
+        == "Returned 2 rows."
+    )
+    assert build_deterministic_answer_text(["department"], []) == "Returned 0 rows."
+
+
+def test_dependencies_lazy_engine_and_llm_factory(tmp_path: Path) -> None:
+    app = FastAPI()
+    app.state.settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        llm_provider="gemini",
+        llm_model="gemini-test",
+        llm_api_key="k",
+    )
+
+    @app.get("/probe")
+    async def probe(request: Request) -> dict[str, str]:
+        engine = get_db_engine(request)
+        provider = get_llm_provider(request, request.app.state.settings)
+        return {"engine": str(engine.url), "provider": type(provider).__name__}
+
+    client = TestClient(app)
+    resp = client.get("/probe")
+    assert resp.status_code == 200
+    assert resp.json()["provider"] == "GeminiProvider"
+    app.state.db_engine.dispose()
+
+    app.state.settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        llm_provider="openai_compat",
+        llm_model="gpt-test",
+        llm_api_key="k",
+        llm_base_url="https://example.invalid/v1",
+    )
+    resp_compat = client.get("/probe")
+    assert resp_compat.json()["provider"] == "OpenAICompatProvider"
+    assert isinstance(
+        OpenAICompatProvider(api_key="k", model_name="m", base_url="https://x"),
+        OpenAICompatProvider,
+    )
+    assert isinstance(GeminiProvider(api_key="k", model_name="m"), GeminiProvider)
+
+    app.state.settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        llm_provider="unknown_provider",
+    )
+    with pytest.raises(UpstreamLLMError) as exc_info:
+        client.get("/probe")
+    assert exc_info.value.code == "LLM_NOT_CONFIGURED"
+
+
+def test_503_retries_four_times_total_with_backoff() -> None:
+    sleeps: list[float] = []
+    attempts = 0
+
+    def _flaky_then_ok() -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts < 4:
+            raise RetryableProviderError(503, "Model experiencing high demand")
+        return "ok"
+
+    result = run_with_retries(_flaky_then_ok, base_delay_s=0.1, sleep_fn=sleeps.append)
+    assert result == "ok"
+    assert attempts == 4
+    assert sleeps == [0.1, 0.2, 0.4]
+
+    always_503_attempts = 0
+
+    def _always_503() -> str:
+        nonlocal always_503_attempts
+        always_503_attempts += 1
+        raise RetryableProviderError(503, "High demand")
+
+    with pytest.raises(UpstreamLLMError):
+        run_with_retries(_always_503, base_delay_s=0.0)
+    assert always_503_attempts == 4
+
+
+def test_smoke_llm_prints_one_line_error_without_traceback(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from scripts import smoke_llm
+
+    class _FailingProvider:
+        provider_name = "gemini"
+        model_name = "test-model"
+
+        def generate_structured(self, **_kwargs: Any) -> Any:
+            raise UpstreamLLMError("503 UNAVAILABLE high demand", code="LLM_FAILURE")
+
+        def generate_text(self, **_kwargs: Any) -> Any:
+            return "", None
+
+    monkeypatch.setattr(smoke_llm, "_build_provider", lambda _s: _FailingProvider())
+    exit_code = smoke_llm.run_smoke()
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    lines = [line for line in captured.out.strip().splitlines() if line]
+    assert len(lines) == 1
+    assert "ERROR [LLM_FAILURE]:" in lines[0]
+    assert "Traceback" not in captured.out
+
+
+def test_orchestrator_uncovered_branches_sheet_pandas_truncated_and_intents(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(CodeValidationError):
+        _validate_plan_columns(
+            AnalysisPlan(
+                intent="anomaly",
+                columns=["missing_col"],
+            ),
+            {"department", "salary"},
+        )
+    with pytest.raises(CodeValidationError):
+        _validate_plan_columns(
+            AnalysisPlan(
+                intent="trend",
+                date_column="bad_date",
+                value_column="bad_val",
+            ),
+            {"department", "salary"},
+        )
+
+    settings = Settings(
+        _env_file=None,
+        api_key="test-key",
+        data_dir=tmp_path / "data",
+        enable_pandas_engine=False,
+        llm_provider="fake",
+        llm_model="fake-model",
+    )
+    app = create_app(settings=settings)
+    fake_llm = FakeLLM(
+        structured_responses=[
+            AnalysisPlan(intent="query", engine="pandas", code="result = df"),
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code=(
+                    "WITH a AS (SELECT employee_id FROM data), "
+                    "b AS (SELECT employee_id FROM data) "
+                    "SELECT a.employee_id FROM a CROSS JOIN b"
+                ),
+            ),
+            AnalysisPlan(intent="summary"),
+            AnalysisPlan(intent="anomaly", columns=["salary"]),
+        ]
+    )
+    app.state.llm_provider = fake_llm
+
+    with TestClient(app) as client:
+        xlsx_bytes = (FIXTURES_DIR / "multi_sheet.xlsx").read_bytes()
+        up_xlsx = client.post(
+            "/api/v1/datasets",
+            headers=_headers(),
+            files={"file": ("multi_sheet.xlsx", xlsx_bytes, "application/octet-stream")},
+        )
+        xlsx_id = up_xlsx.json()["dataset_id"]
+        not_ready = client.post(
+            f"/api/v1/datasets/{xlsx_id}/ask",
+            headers=_headers(),
+            json={"question": "Total?"},
+        )
+        assert not_ready.status_code == 409
+        assert not_ready.json()["error"]["code"] == "SHEET_NOT_SELECTED"
+
+        hr_bytes = (FIXTURES_DIR / "hr.csv").read_bytes()
+        up_hr = client.post(
+            "/api/v1/datasets",
+            headers=_headers(),
+            files={"file": ("hr.csv", hr_bytes, "text/csv")},
+        )
+        hr_id = up_hr.json()["dataset_id"]
+
+        capped_resp = client.post(
+            f"/api/v1/datasets/{hr_id}/ask",
+            headers=_headers(),
+            json={"question": "List pairs"},
+        )
+        assert capped_resp.status_code == 200
+        assert capped_resp.json()["truncated"] is True
+        assert any("1,000" in w for w in capped_resp.json()["warnings"])
+        assert capped_resp.json()["text"] == "Returned 1000 rows."
+
+        summary_resp = client.post(
+            f"/api/v1/datasets/{hr_id}/ask",
+            headers=_headers(),
+            json={"question": "Summarize dataset"},
+        )
+        assert summary_resp.status_code == 200
+        assert "200 rows" in summary_resp.json()["text"]
+        assert summary_resp.json()["insights"]
+
+        anom_resp = client.post(
+            f"/api/v1/datasets/{hr_id}/ask",
+            headers=_headers(),
+            json={"question": "Find unusual salaries"},
+        )
+        assert anom_resp.status_code == 200
+        assert "3 unusual value(s)" in anom_resp.json()["text"]
+
+    settings_pd = Settings(
+        _env_file=None,
+        api_key="test-key",
+        data_dir=tmp_path / "data_pd",
+        enable_pandas_engine=True,
+        llm_provider="fake",
+        llm_model="fake-model",
+    )
+    app_pd = create_app(settings=settings_pd)
+    app_pd.state.llm_provider = FakeLLM(
+        structured_responses=[
+            AnalysisPlan(
+                intent="query",
+                engine="pandas",
+                code=(
+                    "result = df.groupby('department')['salary'].mean()"
+                    ".reset_index().sort_values('salary', ascending=False)"
+                ),
+            ),
+            AnalysisPlan(
+                intent="trend",
+                date_column="date",
+                value_column="revenue",
+            ),
+        ]
+    )
+    with TestClient(app_pd) as client_pd:
+        hr_up = client_pd.post(
+            "/api/v1/datasets",
+            headers=_headers(),
+            files={"file": ("hr.csv", (FIXTURES_DIR / "hr.csv").read_bytes(), "text/csv")},
+        )
+        pd_resp = client_pd.post(
+            f"/api/v1/datasets/{hr_up.json()['dataset_id']}/ask",
+            headers=_headers(),
+            json={"question": "Mean salary by department using pandas"},
+        )
+        assert pd_resp.status_code == 200
+        assert pd_resp.json()["engine"] == "pandas"
+
+        sales_up = client_pd.post(
+            "/api/v1/datasets",
+            headers=_headers(),
+            files={"file": ("sales.csv", (FIXTURES_DIR / "sales.csv").read_bytes(), "text/csv")},
+        )
+        trend_resp = client_pd.post(
+            f"/api/v1/datasets/{sales_up.json()['dataset_id']}/ask",
+            headers=_headers(),
+            json={"question": "What is the revenue trend?"},
+        )
+        assert trend_resp.status_code == 200
+        assert "increasing trend" in trend_resp.json()["text"]

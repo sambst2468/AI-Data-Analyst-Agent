@@ -7,6 +7,7 @@ from app.config import Settings
 from app.llm.base import RetryableProviderError
 from app.llm.fake import FakeLLM
 from app.main import create_app
+from app.schemas.analytics import InsightDraft, InsightList
 from app.schemas.plan import AnalysisPlan, ChartSpec
 from app.storage.db import AnswerRecord, make_session_factory
 
@@ -238,7 +239,9 @@ def test_A07_follow_up_includes_previous_turn_in_context(tmp_path: Path) -> None
         assert second.status_code == 200
         assert second.json()["rows"] == [["Sales", 40, 12]]
 
-        planner_calls = [call for call in fake_llm.calls if call.kind == "structured"]
+        planner_calls = [
+            call for call in fake_llm.calls if call.response_model_name == "AnalysisPlan"
+        ]
         assert len(planner_calls) == 2
         assert "<conversation_history>" in planner_calls[1].user_prompt
         assert "What is attrition by department?" in planner_calls[1].user_prompt
@@ -363,9 +366,17 @@ def test_A12_pii_csv_masks_email_and_phone_in_captured_prompts(tmp_path: Path) -
         engine="sql",
         code="SELECT department, AVG(score) AS avg_score FROM data GROUP BY department",
     )
+    insight_plan = InsightList(
+        insights=[
+            InsightDraft(
+                type="observation",
+                template="{f1_label} is {f1}.",
+                fact_ids=["f1"],
+            )
+        ]
+    )
     fake_llm = FakeLLM(
-        structured_responses=[safe_plan],
-        text_responses=["Engineering has the highest average score at 94."],
+        structured_responses=[safe_plan, insight_plan],
     )
     with _make_client(tmp_path, fake_llm) as client:
         dataset_id = _upload_fixture(client, "pii.csv")
@@ -397,3 +408,37 @@ def test_A12_pii_csv_masks_email_and_phone_in_captured_prompts(tmp_path: Path) -
         for pii_value in forbidden_pii:
             assert pii_value not in all_prompts
         assert "[REDACTED_PII]" in fake_llm.calls[0].user_prompt
+
+
+def test_repair_prompt_masks_pii_in_samples_and_error(tmp_path: Path) -> None:
+    bad_first_plan = AnalysisPlan(
+        intent="query",
+        engine="sql",
+        code="SELECT nonexistent_col FROM data WHERE email = 'aarav.sharma@example.com'",
+    )
+    safe_second_plan = AnalysisPlan(
+        intent="query",
+        engine="sql",
+        code="SELECT department, COUNT(*) AS headcount FROM data GROUP BY department",
+    )
+    fake_llm = FakeLLM(structured_responses=[bad_first_plan, safe_second_plan])
+    with _make_client(tmp_path, fake_llm) as client:
+        dataset_id = _upload_fixture(client, "pii.csv")
+        resp = client.post(
+            f"/api/v1/datasets/{dataset_id}/ask",
+            headers=_headers(),
+            json={"question": "Headcount by department?"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "ok"
+
+        repair_prompt = fake_llm.calls[1].user_prompt
+        assert "<previous_attempt_error>" in repair_prompt
+        for leaked in (
+            "aarav.sharma@example.com",
+            "maya.lin@example.org",
+            "+1-555-010-1001",
+            "555-010-1002",
+            "Aarav Sharma",
+        ):
+            assert leaked not in repair_prompt

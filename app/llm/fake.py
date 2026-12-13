@@ -36,14 +36,29 @@ class FakeLLM:
         self,
         structured_responses: Sequence[FakeResponseItem] = (),
         text_responses: Sequence[str | Exception | Callable[[str, str], str]] = (),
+        insight_responses: Sequence[FakeResponseItem] | None = None,
         model_name: str = "fake-model",
         max_retries: int = 2,
     ) -> None:
         self.model_name = model_name
         self._structured_queue = list(structured_responses)
         self._text_queue = list(text_responses)
+        self._insight_queue = list(insight_responses) if insight_responses is not None else None
         self._max_retries = max_retries
         self.calls: list[CapturedLLMCall] = []
+
+    def _pop_structured_item(self, response_model: type[TModel]) -> FakeResponseItem:
+        if response_model.__name__ == "InsightList":
+            if self._insight_queue is not None:
+                if not self._insight_queue:
+                    raise InvalidLLMOutputError("FakeLLM insight queue exhausted.")
+                return self._insight_queue.pop(0)
+            if self._structured_queue and type(self._structured_queue[0]).__name__ == "InsightList":
+                return self._structured_queue.pop(0)
+            raise InvalidLLMOutputError("No InsightList queued in FakeLLM.")
+        if not self._structured_queue:
+            raise InvalidLLMOutputError("FakeLLM structured queue exhausted.")
+        return self._structured_queue.pop(0)
 
     def generate_structured(
         self,
@@ -64,9 +79,7 @@ class FakeLLM:
         )
 
         def _invoke() -> tuple[TModel, LLMUsage]:
-            if not self._structured_queue:
-                raise InvalidLLMOutputError("FakeLLM structured queue exhausted.")
-            item = self._structured_queue.pop(0)
+            item = self._pop_structured_item(response_model)
             if isinstance(item, TimeoutError):
                 raise GatewayTimeoutError(
                     f"LLM provider timed out after {timeout_s}s.",

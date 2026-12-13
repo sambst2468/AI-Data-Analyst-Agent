@@ -99,7 +99,7 @@ def build_planner_prompt(
         sections.extend(
             [
                 "<previous_attempt_error>",
-                previous_error,
+                redact_text(previous_error),
                 "</previous_attempt_error>",
             ]
         )

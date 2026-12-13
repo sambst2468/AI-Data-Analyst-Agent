@@ -9,6 +9,7 @@ from fastapi import APIRouter, FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import Engine
 
+from app.api.analyze import router as analyze_router
 from app.api.ask import router as ask_router
 from app.api.datasets import router as datasets_router
 from app.api.health import router as health_router
@@ -99,6 +100,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     api_v1.include_router(health_router)
     api_v1.include_router(datasets_router)
     api_v1.include_router(ask_router)
+    api_v1.include_router(analyze_router)
     application.include_router(api_v1)
 
     return application

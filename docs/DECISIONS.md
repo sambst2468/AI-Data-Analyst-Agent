@@ -31,3 +31,14 @@
 4. **LLM model configuration**: `GeminiProvider` and `OpenAICompatProvider` read `model_name` strictly from `LLM_MODEL` without hardcoding fallback model IDs.
 5. **Chart output format**: `build_chart` returns Plotly figure JSON (`json.loads(figure.to_json())`) or `None` for single-value metric cards and non-chartable table results.
 6. **Pandas worker memory limit & timeout handshake**: Raised `_DEFAULT_MEMORY_LIMIT_MB` from `512` to `2048` (2 GiB) because Linux `RLIMIT_AS` bounds virtual address space (`VmSize` including `pandas`/`numpy`/OpenBLAS/`duckdb` mappings), where 512 MiB rejected legitimate large DataFrames (`200,000 x 20`) while `RLIMIT_DATA` does not reliably bound all `mmap` allocations; `2048 MiB` allows max-spec inputs while catching memory bombs with dedicated error code `MEMORY_LIMIT_EXCEEDED`. Added a worker `{"ready": True}` handshake so `QUERY_TIMEOUT_S` starts only after spawn, imports, and DataFrame loading finish.
+
+## Phase 4
+
+1. **Deterministic `/ask` answer text**: `/ask` builds `response.text` strictly in Python (`build_deterministic_answer_text`) from computed rows without calling the LLM:
+   - Single cell: `"<Humanized metric> is <formatted value>."`
+   - Ranked/grouped table (categorical first column with grouped/ordered query or 2-col group+metric): `"<top label> has the highest <humanized metric> at <value>."`, appending `" (<part> of <total>)"` when count columns exist.
+   - Otherwise: `"Returned N rows."`
+   - Columns whose names contain `rate`, `pct`, `percent`, or `ratio` with values in `[0, 1]` are scaled by 100 and formatted with one decimal (`30.0%`).
+2. **503 "high demand" retry budget**: `run_with_retries` allows up to 3 retries (4 attempts total) with exponential backoff on HTTP 503 errors, and 2 retries (3 attempts total) on 429 and other 5xx errors.
+3. **Phase 4 dependencies & analytics**: Added `scipy` and `scikit-learn` to `pyproject.toml` and `requirements.lock`. Univariate anomalies support `iqr`, `modified_zscore` (with `1.253314 * mean_abs_dev` fallback when `MAD == 0`), and `isolation_forest` (`random_state=42`, >= 100 rows). Trends use `scipy.stats.theilslopes`, `scipy.stats.kendalltau`, and the same MAD-zero fallback on residuals.
+4. **Grounded insights**: Up to 5 `InsightDraft` templates are generated via structured output, verified for valid placeholders and zero digits outside `{...}`, retried once on validation failure, and rendered deterministically (appending `"small sample"` when `n < 30`) with deterministic fallback sentences if both attempts fail.

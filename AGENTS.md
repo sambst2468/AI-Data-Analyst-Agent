@@ -14,6 +14,7 @@ You are building the AI Data Analyst Agent. `PROJECT_SPEC.md` in this folder is 
 8. Never commit secrets. Keep `.env` in `.gitignore` and keep `.env.example` current.
 9. Check the current official documentation before using any LLM SDK call or model name. Do not rely on memory.
 10. If a requirement is ambiguous, choose the simplest safe option and record it in `docs/DECISIONS.md`.
+11. A phase is only complete when the latest GitHub Actions run on main is green. Treat any difference between Windows and Linux as a bug to fix, not skip.
 
 ## Code style
 

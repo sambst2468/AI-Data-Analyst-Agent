@@ -2,13 +2,18 @@ import time
 import uuid
 from typing import Any
 
-from app.agent.context import build_phraser_prompt, build_planner_prompt
-from app.agent.prompts import (
-    PHRASER_SYSTEM_PROMPT,
-    PLANNER_PROMPT_VERSION,
-    PLANNER_SYSTEM_PROMPT,
-)
+from app.agent.context import build_planner_prompt
+from app.agent.prompts import PLANNER_PROMPT_VERSION, PLANNER_SYSTEM_PROMPT
 from app.agent.redactor import detect_pii_columns, redact_text
+from app.analytics.anomalies import detect_anomalies, load_cleaned_dataframe
+from app.analytics.facts import (
+    build_facts_from_anomalies,
+    build_facts_from_profile,
+    build_facts_from_query,
+    build_facts_from_trends,
+)
+from app.analytics.insights import generate_grounded_insights
+from app.analytics.trends import detect_trends
 from app.charts.builder import build_chart
 from app.config import Settings
 from app.errors import BadRequestError, ConflictError
@@ -23,6 +28,9 @@ from app.storage.files import get_duckdb_path
 from app.storage.repository import DatasetRepository
 
 _MAX_PLAN_ATTEMPTS = 3
+_RATE_HINTS = ("rate", "pct", "percent", "ratio")
+_PART_COUNT_HINTS = ("leaver", "event", "churn", "attrition", "part", "numerator", "count")
+_TOTAL_COUNT_HINTS = ("headcount", "total", "size", "group", "population", "denominator")
 
 
 def _validate_plan_columns(plan: AnalysisPlan, valid_columns: set[str]) -> None:
@@ -41,18 +49,131 @@ def _validate_plan_columns(plan: AnalysisPlan, valid_columns: set[str]) -> None:
         )
 
 
-def _format_deterministic_summary(
+def _is_numeric(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _humanize_metric(col_name: str) -> str:
+    return " ".join(part for part in col_name.strip().split("_") if part).lower() or col_name
+
+
+def _format_metric_value(col_name: str, value: Any, col_values: list[Any]) -> str:
+    if not _is_numeric(value):
+        return redact_text(str(value))
+    lowered = col_name.lower()
+    if any(hint in lowered for hint in _RATE_HINTS):
+        nums = [float(v) for v in col_values if _is_numeric(v)]
+        scaled = (
+            float(value) * 100.0 if nums and all(0.0 <= v <= 1.0 for v in nums) else float(value)
+        )
+        return f"{scaled:.1f}%"
+    fval = float(value)
+    if isinstance(value, int) or fval.is_integer():
+        return str(int(fval))
+    return f"{fval:.2f}".rstrip("0").rstrip(".")
+
+
+def _extract_count_pair(
+    columns: list[str],
+    row: list[Any],
+    metric_idx: int,
+) -> tuple[int, int] | None:
+    candidates: list[tuple[str, int]] = []
+    for idx, (col, cell) in enumerate(zip(columns, row, strict=True)):
+        if idx == metric_idx or not _is_numeric(cell):
+            continue
+        fval = float(cell)
+        if fval >= 0 and (isinstance(cell, int) or fval.is_integer()):
+            candidates.append((col.lower(), int(fval)))
+    if len(candidates) < 2:
+        return None
+
+    total_item = next(
+        (item for item in candidates if any(hint in item[0] for hint in _TOTAL_COUNT_HINTS)),
+        None,
+    )
+    part_item = next(
+        (
+            item
+            for item in candidates
+            if item != total_item and any(hint in item[0] for hint in _PART_COUNT_HINTS)
+        ),
+        None,
+    )
+    if total_item is not None and part_item is not None and 0 <= part_item[1] <= total_item[1]:
+        return part_item[1], total_item[1]
+
+    sorted_counts = sorted(candidates, key=lambda item: item[1])
+    low, high = sorted_counts[0][1], sorted_counts[-1][1]
+    if 0 <= low <= high and high > 0:
+        return low, high
+    return None
+
+
+def build_deterministic_answer_text(
     columns: list[str],
     rows: list[list[Any]],
-    truncated: bool,
+    *,
+    code: str | None = None,
+    pii_columns: set[str] | None = None,
 ) -> str:
-    if not rows:
-        return "The query executed successfully and returned 0 rows."
+    """Build deterministic plain-English answer text strictly from computed result rows."""
+    if not rows or not columns:
+        return "Returned 0 rows."
+
+    masked_cols = pii_columns or set()
     if len(rows) == 1 and len(columns) == 1:
-        return f"Result ({columns[0]}): {rows[0][0]}."
-    first_pairs = ", ".join(f"{col}={val}" for col, val in zip(columns, rows[0], strict=True))
-    suffix = " (output capped at 1,000 rows)" if truncated else ""
-    return f"Returned {len(rows)} row(s){suffix}. Top row: {first_pairs}."
+        col_name = columns[0]
+        metric_name = _humanize_metric(col_name)
+        val = (
+            "[REDACTED_PII]"
+            if col_name in masked_cols
+            else _format_metric_value(col_name, rows[0][0], [rows[0][0]])
+        )
+        return f"{metric_name.capitalize()} is {val}."
+
+    col_values = [[row[idx] for row in rows] for idx in range(len(columns))]
+    first_col_vals = [v for v in col_values[0] if v is not None]
+    first_is_category = bool(first_col_vals) and all(isinstance(v, str) for v in first_col_vals)
+
+    numeric_indices = [
+        idx for idx in range(1, len(columns)) if any(_is_numeric(v) for v in col_values[idx])
+    ]
+    lowered_code = (code or "").lower()
+    is_ranked_or_grouped = (
+        first_is_category
+        and bool(numeric_indices)
+        and (
+            len(rows) == 1
+            or len(columns) == 2
+            or "group by" in lowered_code
+            or "order by" in lowered_code
+            or "groupby" in lowered_code
+            or "sort_values" in lowered_code
+        )
+    )
+
+    if is_ranked_or_grouped:
+        rate_indices = [
+            idx
+            for idx in numeric_indices
+            if any(hint in columns[idx].lower() for hint in _RATE_HINTS)
+        ]
+        metric_idx = rate_indices[0] if rate_indices else numeric_indices[-1]
+        metric_col = columns[metric_idx]
+        top_raw = rows[0][0]
+        top_label = "[REDACTED_PII]" if columns[0] in masked_cols else redact_text(str(top_raw))
+        formatted_val = _format_metric_value(
+            metric_col, rows[0][metric_idx], col_values[metric_idx]
+        )
+        count_pair = _extract_count_pair(columns, rows[0], metric_idx)
+        count_suffix = f" ({count_pair[0]} of {count_pair[1]})" if count_pair else ""
+        return (
+            f"{top_label} has the highest {_humanize_metric(metric_col)} "
+            f"at {formatted_val}{count_suffix}."
+        )
+
+    return f"Returned {len(rows)} rows."
 
 
 def _build_profile_summary(profile: DatasetProfile) -> str:
@@ -127,10 +248,7 @@ def ask_question(
             total_usage.completion_tokens += usage.completion_tokens
             total_usage.total_tokens += usage.total_tokens
             _validate_plan_columns(plan, valid_columns)
-        except InvalidLLMOutputError as exc:
-            last_error = exc.message
-            continue
-        except CodeValidationError as exc:
+        except (InvalidLLMOutputError, CodeValidationError) as exc:
             last_error = exc.message
             continue
 
@@ -206,46 +324,85 @@ def ask_question(
             assumptions=selected_plan.assumptions,
         )
     elif selected_plan.intent == "summary":
+        facts = build_facts_from_profile(profile)
+        insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
+        _accumulate_usage(total_usage, ins_usage)
         response = AnswerResponse(
             answer_id=answer_id,
             conversation_id=resolved_conv_id,
             status="ok",
             text=_build_profile_summary(profile),
             assumptions=selected_plan.assumptions,
+            insights=[item.model_dump() for item in insights],
         )
-    elif selected_plan.intent in {"anomaly", "trend"}:
+    elif selected_plan.intent == "anomaly":
+        dataframe = load_cleaned_dataframe(duckdb_path)
+        anom_resp = detect_anomalies(
+            dataframe,
+            profile,
+            columns=selected_plan.columns or None,
+            method="iqr",
+        )
+        facts = build_facts_from_anomalies(anom_resp)
+        insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
+        _accumulate_usage(total_usage, ins_usage)
+        flagged_rows: list[list[Any]] = []
+        for res in anom_resp.results:
+            for item in res.flagged:
+                flagged_rows.append([res.column, item.row_number, item.value, item.reason])
+        total_flagged = sum(res.count for res in anom_resp.results)
         response = AnswerResponse(
             answer_id=answer_id,
             conversation_id=resolved_conv_id,
             status="ok",
-            text=selected_plan.message or f"Use the /{selected_plan.intent} endpoint for analysis.",
+            text=f"Detected {total_flagged} unusual value(s) using the IQR method.",
+            columns=["column", "row_number", "value", "reason"] if flagged_rows else [],
+            rows=flagged_rows[:1000],
+            truncated=len(flagged_rows) > 1000,
+            chart=anom_resp.chart,
             assumptions=selected_plan.assumptions,
+            insights=[item.model_dump() for item in insights],
+            warnings=anom_resp.warnings,
+        )
+    elif selected_plan.intent == "trend":
+        assert selected_plan.date_column is not None and selected_plan.value_column is not None
+        dataframe = load_cleaned_dataframe(duckdb_path)
+        trend_resp = detect_trends(
+            dataframe,
+            profile,
+            date_column=selected_plan.date_column,
+            value_column=selected_plan.value_column,
+            aggregation="auto",
+        )
+        facts = build_facts_from_trends(trend_resp)
+        insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
+        _accumulate_usage(total_usage, ins_usage)
+        trend_rows = [[pt.period, pt.value, pt.trend_value] for pt in trend_resp.points]
+        response = AnswerResponse(
+            answer_id=answer_id,
+            conversation_id=resolved_conv_id,
+            status="ok",
+            text=trend_resp.text,
+            columns=["period", selected_plan.value_column, "trend_value"] if trend_rows else [],
+            rows=trend_rows,
+            chart=trend_resp.chart,
+            assumptions=selected_plan.assumptions,
+            insights=[item.model_dump() for item in insights],
+            warnings=trend_resp.warnings,
         )
     else:
         assert exec_result is not None
         chart_json = build_chart(selected_plan.chart, exec_result.columns, exec_result.rows)
-        phraser_prompt = build_phraser_prompt(
-            question=question,
-            columns=exec_result.columns,
-            rows=exec_result.rows,
-            assumptions=selected_plan.assumptions,
-            truncated=exec_result.truncated,
-            pii_columns=pii_columns,
-        )
-        phrased_text, phraser_usage = llm.generate_text(
-            system_prompt=PHRASER_SYSTEM_PROMPT,
-            user_prompt=phraser_prompt,
-            timeout_s=settings.llm_timeout_s,
-        )
-        total_usage.prompt_tokens += phraser_usage.prompt_tokens
-        total_usage.completion_tokens += phraser_usage.completion_tokens
-        total_usage.total_tokens += phraser_usage.total_tokens
-
-        final_text = phrased_text.strip() or _format_deterministic_summary(
+        final_text = build_deterministic_answer_text(
             exec_result.columns,
             exec_result.rows,
-            exec_result.truncated,
+            code=selected_plan.code,
+            pii_columns=pii_columns,
         )
+        facts = build_facts_from_query(exec_result.columns, exec_result.rows, pii_columns)
+        insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
+        _accumulate_usage(total_usage, ins_usage)
+
         warnings: list[str] = []
         if exec_result.truncated:
             warnings.append("Result output was capped at 1,000 rows.")
@@ -262,6 +419,7 @@ def ask_question(
             truncated=exec_result.truncated,
             chart=chart_json,
             assumptions=selected_plan.assumptions,
+            insights=[item.model_dump() for item in insights],
             warnings=warnings,
         )
 
@@ -278,6 +436,12 @@ def ask_question(
         usage=total_usage,
     )
     return response
+
+
+def _accumulate_usage(total: LLMUsage, delta: LLMUsage) -> None:
+    total.prompt_tokens += delta.prompt_tokens
+    total.completion_tokens += delta.completion_tokens
+    total.total_tokens += delta.total_tokens
 
 
 def _persist_answer(
