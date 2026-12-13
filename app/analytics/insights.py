@@ -1,5 +1,6 @@
 import json
 import re
+from typing import Literal
 
 from app.analytics.facts import format_fact_value
 from app.errors import GatewayTimeoutError, UpstreamLLMError
@@ -57,6 +58,8 @@ def verify_insight_template(
 def render_insight(
     draft: InsightDraft,
     facts_by_id: dict[str, FactItem],
+    *,
+    source: Literal["model", "fallback"] = "model",
 ) -> RenderedInsight:
     """Render verified template placeholders using computed facts and small-sample labels."""
     rendered = draft.template.strip()
@@ -90,6 +93,7 @@ def render_insight(
         type=draft.type,
         text=rendered,
         fact_ids=referenced_ids,
+        source=source,
     )
 
 
@@ -103,7 +107,7 @@ def build_deterministic_insights(facts: list[FactItem]) -> list[RenderedInsight]
             template=f"{{{fact.id}_label}} is {{{fact.id}}}.",
             fact_ids=[fact.id],
         )
-        rendered.append(render_insight(draft, facts_by_id))
+        rendered.append(render_insight(draft, facts_by_id, source="fallback"))
     return rendered
 
 

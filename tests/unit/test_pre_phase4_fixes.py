@@ -166,6 +166,66 @@ def test_smoke_llm_prints_one_line_error_without_traceback(
     assert "Traceback" not in captured.out
 
 
+def test_smoke_llm_runs_three_questions_and_reports_insight_source(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from app.schemas.analytics import InsightDraft, InsightList
+    from scripts import smoke_llm
+
+    fake_llm = FakeLLM(
+        structured_responses=[
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code=(
+                    "SELECT department, "
+                    "ROUND(AVG(CASE WHEN attrition = 'Yes' THEN 1.0 ELSE 0.0 END), 4) "
+                    "AS attrition_rate "
+                    "FROM data GROUP BY department ORDER BY attrition_rate DESC"
+                ),
+            ),
+            AnalysisPlan(intent="trend", date_column="date", value_column="revenue"),
+            AnalysisPlan(intent="anomaly", columns=["salary"]),
+        ],
+        insight_responses=[
+            InsightList(
+                insights=[
+                    InsightDraft(
+                        type="observation",
+                        template="{f1_label} is {f1}.",
+                        fact_ids=["f1"],
+                    )
+                ]
+            ),
+            InsightList(insights=[]),
+            InsightList(insights=[]),
+            InsightList(
+                insights=[
+                    InsightDraft(
+                        type="risk",
+                        template="{f1_label} is {f1}.",
+                        fact_ids=["f1"],
+                    )
+                ]
+            ),
+        ],
+    )
+    monkeypatch.setattr(smoke_llm, "_build_provider", lambda _s: fake_llm)
+    exit_code = smoke_llm.run_smoke()
+    captured = capsys.readouterr()
+
+    assert exit_code == 0
+    assert "[1] hr.csv: Which department has the highest attrition rate?" in captured.out
+    assert "[2] sales.csv: Is revenue trending up?" in captured.out
+    assert "[3] hr.csv: Are there any unusual salaries?" in captured.out
+    assert "[model] (observation)" in captured.out
+    assert "[fallback] (observation)" in captured.out
+    assert "[model] (risk)" in captured.out
+    assert "Text:" in captured.out
+    assert "Code:" in captured.out
+
+
 def test_orchestrator_uncovered_branches_sheet_pandas_truncated_and_intents(
     tmp_path: Path,
 ) -> None:

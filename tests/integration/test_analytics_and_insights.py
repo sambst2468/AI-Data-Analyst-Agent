@@ -228,6 +228,7 @@ def test_G01_insight_containing_typed_number_rejected() -> None:
     assert len(fake_llm.calls) == 2
     assert rendered
     assert rendered[0].text == "Sales attrition rate is 30.0%."
+    assert rendered[0].source == "fallback"
 
 
 def test_G02_insight_unknown_placeholder_rejected() -> None:
@@ -252,6 +253,7 @@ def test_G03_hr_group_n_10_receives_small_sample_label(tmp_path: Path) -> None:
         fact_ids=["f1"],
     )
     rendered = render_insight(draft, {"f1": hr_fact})
+    assert rendered.source == "model"
     assert "small sample" in rendered.text.lower()
     assert "n=10" in rendered.text
 

@@ -118,3 +118,4 @@ class RenderedInsight(BaseModel):
     type: Literal["observation", "risk", "suggested_next_step"]
     text: str
     fact_ids: list[str] = Field(default_factory=list)
+    source: Literal["model", "fallback"] = "model"
