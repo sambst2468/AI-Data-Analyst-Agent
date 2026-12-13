@@ -14,7 +14,7 @@ def test_settings_defaults() -> None:
     assert settings.max_columns == 200
     assert settings.query_timeout_s == 10
     assert settings.llm_timeout_s == 30
-    assert settings.enable_pandas_engine is True
+    assert settings.enable_pandas_engine is False
     assert settings.send_sample_values is True
     assert settings.retention_hours == 24
 

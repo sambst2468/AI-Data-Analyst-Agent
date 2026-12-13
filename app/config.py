@@ -27,7 +27,7 @@ class Settings(BaseSettings):
     max_columns: int = Field(default=200, ge=1)
     query_timeout_s: int = Field(default=10, ge=1)
     llm_timeout_s: int = Field(default=30, ge=1)
-    enable_pandas_engine: bool = True
+    enable_pandas_engine: bool = False
     send_sample_values: bool = True
     retention_hours: int = Field(default=24, ge=1)
 

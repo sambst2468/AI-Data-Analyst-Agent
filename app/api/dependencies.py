@@ -5,7 +5,10 @@ from fastapi import Depends, Header, Request
 from sqlalchemy import Engine
 
 from app.config import Settings
-from app.errors import UnauthorizedError
+from app.errors import UnauthorizedError, UpstreamLLMError
+from app.llm.base import LLMProvider
+from app.llm.gemini import GeminiProvider
+from app.llm.openai_compat import OpenAICompatProvider
 from app.storage.db import create_sqlite_engine, init_db
 from app.storage.files import get_metadata_db_path
 from app.storage.repository import DatasetRepository
@@ -50,3 +53,27 @@ def require_session_and_api_key(
         raise UnauthorizedError("Missing or invalid X-Session-ID header.", code="MISSING_SESSION")
 
     return x_session_id.strip()
+
+
+def get_llm_provider(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+) -> LLMProvider:
+    """Return configured or overridden LLM provider instance."""
+    injected: LLMProvider | None = getattr(request.app.state, "llm_provider", None)
+    if injected is not None:
+        return injected
+
+    provider_name = settings.llm_provider.strip().lower()
+    if provider_name == "gemini":
+        return GeminiProvider(api_key=settings.llm_api_key, model_name=settings.llm_model)
+    if provider_name in {"openai_compat", "openai"}:
+        return OpenAICompatProvider(
+            api_key=settings.llm_api_key,
+            model_name=settings.llm_model,
+            base_url=settings.llm_base_url,
+        )
+    raise UpstreamLLMError(
+        f"Unsupported LLM provider '{settings.llm_provider}'.",
+        code="LLM_NOT_CONFIGURED",
+    )

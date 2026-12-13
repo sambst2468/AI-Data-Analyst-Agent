@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from datetime import date, datetime
 from typing import Any
 
@@ -22,7 +23,8 @@ def _to_snake_case(header: str, index: int) -> str:
     stripped = header.strip()
     if not stripped:
         return f"column_{index + 1}"
-    spaced = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", stripped)
+    ascii_header = unicodedata.normalize("NFKD", stripped).encode("ascii", "ignore").decode("ascii")
+    spaced = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", ascii_header)
     cleaned = _NON_ALNUM_RE.sub("_", spaced).strip("_").lower()
     if not cleaned:
         return f"column_{index + 1}"

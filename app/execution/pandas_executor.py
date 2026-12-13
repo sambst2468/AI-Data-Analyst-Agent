@@ -1,4 +1,5 @@
 import ctypes
+import logging
 import multiprocessing as mp
 import pickle
 import sys
@@ -13,8 +14,11 @@ from app.execution.models import ExecutionResult
 from app.execution.pandas_validator import validate_pandas
 from app.execution.worker import run_pandas_worker
 
+logger = logging.getLogger("app.execution")
+
 _DEFAULT_MAX_OUTPUT_ROWS = 1000
 _DEFAULT_MEMORY_LIMIT_MB = 512
+_job_limit_warned = False
 
 _JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x100
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
@@ -58,12 +62,49 @@ class _JobObjectExtendedLimitInformation(ctypes.Structure):
     ]
 
 
+def _warn_job_limit_once(message: str) -> None:
+    global _job_limit_warned
+    if not _job_limit_warned:
+        logger.warning(message)
+        _job_limit_warned = True
+
+
+def check_windows_job_support(memory_limit_mb: int = _DEFAULT_MEMORY_LIMIT_MB) -> bool:
+    """Verify Windows Job Object memory limits can be configured, warning once if unavailable."""
+    if sys.platform != "win32":
+        return True
+    kernel32 = ctypes.windll.kernel32
+    job_handle: int = kernel32.CreateJobObjectW(None, None)
+    if not job_handle:
+        _warn_job_limit_once("Windows Job Object creation failed; Pandas memory limit inactive.")
+        return False
+
+    info = _JobObjectExtendedLimitInformation()
+    info.BasicLimitInformation.LimitFlags = (
+        _JOB_OBJECT_LIMIT_PROCESS_MEMORY | _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    )
+    info.ProcessMemoryLimit = memory_limit_mb * 1024 * 1024
+    set_ok = bool(
+        kernel32.SetInformationJobObject(
+            job_handle,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+    )
+    kernel32.CloseHandle(job_handle)
+    if not set_ok:
+        _warn_job_limit_once("Windows Job Object limits failed; Pandas memory limit inactive.")
+    return set_ok
+
+
 def _attach_windows_job_limit(pid: int | None, memory_limit_mb: int) -> int | None:
     if sys.platform != "win32" or pid is None:
         return None
     kernel32 = ctypes.windll.kernel32
     job_handle: int = kernel32.CreateJobObjectW(None, None)
     if not job_handle:
+        _warn_job_limit_once("Windows Job Object creation failed; Pandas memory limit inactive.")
         return None
 
     info = _JobObjectExtendedLimitInformation()
@@ -83,12 +124,16 @@ def _attach_windows_job_limit(pid: int | None, memory_limit_mb: int) -> int | No
         if proc_handle:
             kernel32.CloseHandle(proc_handle)
         kernel32.CloseHandle(job_handle)
+        _warn_job_limit_once(
+            "Windows Job Object configuration failed; Pandas memory limit inactive."
+        )
         return None
 
     assign_ok = kernel32.AssignProcessToJobObject(job_handle, proc_handle)
     kernel32.CloseHandle(proc_handle)
     if not assign_ok:
         kernel32.CloseHandle(job_handle)
+        _warn_job_limit_once("Windows Job Object assignment failed; Pandas memory limit inactive.")
         return None
     return job_handle
 

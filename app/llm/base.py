@@ -1,0 +1,87 @@
+import time
+from collections.abc import Callable
+from typing import Protocol, TypeVar
+
+from pydantic import BaseModel
+
+from app.errors import GatewayTimeoutError, UpstreamLLMError
+
+TModel = TypeVar("TModel", bound=BaseModel)
+
+
+class LLMUsage(BaseModel):
+    """Token counts reported by an LLM provider."""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+
+class RetryableProviderError(Exception):
+    """Transient 429 or 5xx error eligible for exponential-backoff retry."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+class InvalidLLMOutputError(ValueError):
+    """Raised when an LLM returns unparseable JSON or invalid schema output."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class LLMProvider(Protocol):
+    """Provider-agnostic interface for structured planning and text phrasing."""
+
+    provider_name: str
+    model_name: str
+
+    def generate_structured(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[TModel],
+        timeout_s: int,
+    ) -> tuple[TModel, LLMUsage]:
+        """Generate and validate a structured Pydantic output."""
+
+    def generate_text(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_s: int,
+    ) -> tuple[str, LLMUsage]:
+        """Generate a plain-text response."""
+
+
+def run_with_retries[TResult](
+    operation: Callable[[], TResult],
+    *,
+    max_retries: int = 2,
+    base_delay_s: float = 0.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> TResult:
+    """Execute operation with exponential backoff retries on 429/5xx failures."""
+    last_error: RetryableProviderError | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            return operation()
+        except RetryableProviderError as exc:
+            last_error = exc
+            if attempt >= max_retries:
+                break
+            if base_delay_s > 0:
+                sleep_fn(base_delay_s * (2**attempt))
+        except GatewayTimeoutError:
+            raise
+    assert last_error is not None
+    raise UpstreamLLMError(
+        f"LLM provider failed after retries (HTTP {last_error.status_code}): {last_error.message}",
+        code="LLM_FAILURE",
+    )

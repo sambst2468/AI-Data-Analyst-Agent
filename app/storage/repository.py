@@ -7,6 +7,7 @@ import pandas as pd
 from sqlalchemy import Engine, delete, select
 
 from app.errors import NotFoundError
+from app.schemas.answer import AnswerHistoryItem, AnswerResponse, AnswerTrace
 from app.schemas.dataset import CleaningMetadata, DatasetProfile
 from app.storage.db import AnswerRecord, DatasetRecord, ReportRecord, make_session_factory
 from app.storage.files import remove_duckdb_files
@@ -148,6 +149,73 @@ class DatasetRepository:
             db_session.execute(delete(DatasetRecord).where(DatasetRecord.id == dataset_id))
             db_session.commit()
         return file_ext, report_paths
+
+    def save_answer(
+        self,
+        answer_id: str,
+        dataset_id: str,
+        conversation_id: str,
+        question: str,
+        response: AnswerResponse,
+        trace: AnswerTrace,
+    ) -> None:
+        """Persist a completed answer and telemetry trace."""
+        record = AnswerRecord(
+            id=answer_id,
+            dataset_id=dataset_id,
+            conversation_id=conversation_id,
+            question=question,
+            response_json=response.model_dump_json(),
+            trace_json=trace.model_dump_json(),
+            created_at=datetime.now(UTC),
+        )
+        with self._session_factory() as db_session:
+            db_session.add(record)
+            db_session.commit()
+
+    def list_answers(self, dataset_id: str, session_id: str) -> list[AnswerHistoryItem]:
+        """Return persisted answers for a dataset owned by session_id, oldest first."""
+        self.get_dataset(dataset_id, session_id)
+        with self._session_factory() as db_session:
+            stmt = (
+                select(AnswerRecord)
+                .where(AnswerRecord.dataset_id == dataset_id)
+                .order_by(AnswerRecord.created_at.asc(), AnswerRecord.id.asc())
+            )
+            records = list(db_session.scalars(stmt))
+        return [
+            AnswerHistoryItem(
+                answer_id=rec.id,
+                conversation_id=rec.conversation_id,
+                question=rec.question,
+                response=AnswerResponse.model_validate_json(rec.response_json),
+                created_at=rec.created_at.isoformat(),
+            )
+            for rec in records
+        ]
+
+    def get_recent_turns(
+        self,
+        dataset_id: str,
+        conversation_id: str,
+        limit: int = 3,
+    ) -> list[tuple[str, AnswerResponse]]:
+        """Return the last N turns for a dataset and conversation in chronological order."""
+        with self._session_factory() as db_session:
+            stmt = (
+                select(AnswerRecord)
+                .where(
+                    AnswerRecord.dataset_id == dataset_id,
+                    AnswerRecord.conversation_id == conversation_id,
+                )
+                .order_by(AnswerRecord.created_at.desc(), AnswerRecord.id.desc())
+                .limit(limit)
+            )
+            records = list(db_session.scalars(stmt))
+        records.reverse()
+        return [
+            (rec.question, AnswerResponse.model_validate_json(rec.response_json)) for rec in records
+        ]
 
 
 def rebuild_duckdb_table(data_dir: Path, dataset_id: str, dataframe: pd.DataFrame) -> None:

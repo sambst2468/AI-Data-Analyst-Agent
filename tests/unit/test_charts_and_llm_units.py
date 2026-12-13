@@ -1,0 +1,306 @@
+from typing import Any
+
+import httpx
+import pytest
+from google.genai import errors as genai_errors
+from pydantic import ValidationError
+
+from app.agent.context import build_planner_prompt
+from app.agent.redactor import contains_pii_value, detect_pii_columns, redact_text
+from app.charts.builder import build_chart
+from app.config import Settings
+from app.errors import GatewayTimeoutError, UpstreamLLMError
+from app.llm.base import InvalidLLMOutputError
+from app.llm.gemini import GeminiProvider
+from app.llm.openai_compat import OpenAICompatProvider
+from app.schemas.dataset import ColumnProfile, DatasetProfile
+from app.schemas.plan import AnalysisPlan, ChartSpec
+
+
+def test_C01_chart_types_for_every_section_8_shape() -> None:
+    assert build_chart(None, ["total"], [[34]]) is None
+
+    bar_chart = build_chart(
+        None,
+        ["department", "headcount"],
+        [["HR", 10], ["Sales", 40], ["Support", 50], ["Engineering", 100]],
+    )
+    assert bar_chart is not None
+    assert bar_chart["data"][0]["type"] == "bar"
+    assert list(bar_chart["data"][0]["x"]) == ["Engineering", "Support", "Sales", "HR"]
+
+    line_chart = build_chart(
+        None,
+        ["date", "revenue"],
+        [["2024-02-01", 1050], ["2024-01-01", 1000], ["2024-03-01", 1100]],
+    )
+    assert line_chart is not None
+    assert line_chart["data"][0]["type"] == "scatter"
+    assert line_chart["data"][0]["mode"] == "lines+markers"
+
+    scatter_chart = build_chart(
+        None,
+        ["tenure", "salary"],
+        [[1, 50000], [3, 70000], [5, 90000]],
+    )
+    assert scatter_chart is not None
+    assert scatter_chart["data"][0]["type"] == "scatter"
+    assert scatter_chart["data"][0]["mode"] == "markers"
+
+    hist_chart = build_chart(
+        None,
+        ["salary"],
+        [[50000], [52000], [55000], [60000]],
+    )
+    assert hist_chart is not None
+    assert hist_chart["data"][0]["type"] == "histogram"
+
+    table_only = build_chart(
+        None,
+        ["dept", "note"],
+        [["Sales", "high"], ["HR", "small"]],
+    )
+    assert table_only is None
+
+    pie_ok = build_chart(
+        ChartSpec(type="pie", x="dept", y="headcount", title="Share"),
+        ["dept", "headcount"],
+        [["Sales", 40], ["HR", 10]],
+    )
+    assert pie_ok is not None
+    assert pie_ok["data"][0]["type"] == "pie"
+
+    pie_too_many = build_chart(
+        ChartSpec(type="pie", x="dept", y="headcount", title="Too Many"),
+        ["dept", "headcount"],
+        [[f"D{i}", i + 1] for i in range(7)],
+    )
+    assert pie_too_many is not None
+    assert pie_too_many["data"][0]["type"] == "bar"
+
+    many_cats = [[f"C{i}", i + 1] for i in range(25)]
+    additive_bar = build_chart(None, ["category", "revenue"], many_cats)
+    assert additive_bar is not None
+    assert "Other" in additive_bar["data"][0]["x"]
+
+    rate_bar = build_chart(None, ["category", "attrition_rate"], many_cats)
+    assert rate_bar is not None
+    assert "Other" not in rate_bar["data"][0]["x"]
+    assert len(rate_bar["data"][0]["x"]) == 20
+
+
+def test_C02_missing_column_in_chart_spec_falls_back_cleanly() -> None:
+    spec = ChartSpec(type="bar", x="nonexistent_x", y="nonexistent_y", title="Broken Spec")
+    chart = build_chart(
+        spec,
+        ["department", "leavers"],
+        [["Sales", 12], ["HR", 2]],
+    )
+    assert chart is not None
+    assert chart["data"][0]["type"] == "bar"
+    assert list(chart["data"][0]["x"]) == ["Sales", "HR"]
+
+
+def test_analysis_plan_model_validator_rules() -> None:
+    with pytest.raises(ValidationError):
+        AnalysisPlan(intent="query")
+
+    with pytest.raises(ValidationError):
+        AnalysisPlan(intent="trend", date_column="date")
+
+    with pytest.raises(ValidationError):
+        AnalysisPlan(intent="clarify")
+
+    with pytest.raises(ValidationError):
+        AnalysisPlan(intent="unanswerable", message="   ")
+
+
+def test_redactor_and_send_sample_values_false() -> None:
+    assert contains_pii_value("user@example.com") is True
+    assert contains_pii_value("normal text") is False
+    assert redact_text("Contact me@example.com or 555-123-4567") == (
+        "Contact [REDACTED_EMAIL] or [REDACTED_PHONE]"
+    )
+    pii_cols = detect_pii_columns(
+        ["notes", "department"],
+        [{"notes": "call 555-123-4567", "department": "Sales"}],
+    )
+    assert pii_cols == {"notes"}
+
+    profile = DatasetProfile(
+        rows=2,
+        cols=2,
+        duplicate_rows=0,
+        columns=[
+            ColumnProfile(
+                name="department",
+                original_name="department",
+                inferred_type="text",
+                null_count=0,
+                unique_count=2,
+                top_values=[{"value": "Sales", "count": 1}],
+            ),
+            ColumnProfile(
+                name="salary",
+                original_name="salary",
+                inferred_type="integer",
+                null_count=0,
+                unique_count=2,
+                min=50000.0,
+                max=60000.0,
+                mean=55000.0,
+                median=55000.0,
+                std=7071.0,
+            ),
+        ],
+    )
+    prompt = build_planner_prompt(
+        question="Count rows",
+        profile=profile,
+        preview_rows=[{"department": "Sales", "salary": 50000}],
+        send_sample_values=False,
+        recent_turns=[],
+    )
+    assert "sample_values" not in prompt
+    assert "top_values" not in prompt
+
+
+def test_gemini_provider_with_mocked_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.llm import gemini as gemini_mod
+
+    class _FakeUsage:
+        prompt_token_count = 12
+        candidates_token_count = 8
+        total_token_count = 20
+
+    class _FakeResponse:
+        def __init__(self, text: str) -> None:
+            self.text = text
+            self.usage_metadata = _FakeUsage()
+
+    valid_json = AnalysisPlan(
+        intent="clarify",
+        message="Which column?",
+    ).model_dump_json()
+
+    class _FakeModels:
+        def __init__(self, outcomes: list[Any]) -> None:
+            self._outcomes = outcomes
+
+        def generate_content(self, **_kwargs: Any) -> _FakeResponse:
+            nxt = self._outcomes.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return _FakeResponse(str(nxt))
+
+    class _FakeClient:
+        def __init__(self, outcomes: list[Any]) -> None:
+            self.models = _FakeModels(outcomes)
+
+    outcomes: list[Any] = [
+        genai_errors.APIError(429, {"error": {"message": "rate limit"}}),
+        valid_json,
+        "Final answer",
+    ]
+    monkeypatch.setattr(gemini_mod.genai, "Client", lambda **_kw: _FakeClient(outcomes))
+
+    provider = GeminiProvider(
+        api_key="fake-key",
+        model_name="gemini-test-model",
+        base_delay_s=0.0,
+    )
+    plan, usage = provider.generate_structured(
+        system_prompt="sys",
+        user_prompt="usr",
+        response_model=AnalysisPlan,
+        timeout_s=5,
+    )
+    assert plan.intent == "clarify"
+    assert usage.total_tokens == 20
+
+    text, _ = provider.generate_text(system_prompt="sys", user_prompt="usr", timeout_s=5)
+    assert text == "Final answer"
+
+    bad_outcomes: list[Any] = ["{not-json"]
+    monkeypatch.setattr(gemini_mod.genai, "Client", lambda **_kw: _FakeClient(bad_outcomes))
+    with pytest.raises(InvalidLLMOutputError):
+        provider.generate_structured(
+            system_prompt="sys",
+            user_prompt="usr",
+            response_model=AnalysisPlan,
+            timeout_s=5,
+        )
+
+    timeout_outcomes: list[Any] = [TimeoutError("timed out")]
+    monkeypatch.setattr(gemini_mod.genai, "Client", lambda **_kw: _FakeClient(timeout_outcomes))
+    with pytest.raises(GatewayTimeoutError):
+        provider.generate_text(system_prompt="sys", user_prompt="usr", timeout_s=5)
+
+    no_model = GeminiProvider(api_key="k", model_name="", base_delay_s=0.0)
+    with pytest.raises(UpstreamLLMError):
+        no_model.generate_text(system_prompt="sys", user_prompt="usr", timeout_s=5)
+
+
+def test_openai_compat_provider_with_mocked_httpx(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.llm import openai_compat as compat_mod
+
+    valid_json = AnalysisPlan(
+        intent="unanswerable",
+        message="Missing column.",
+    ).model_dump_json()
+
+    class _FakeHttpResponse:
+        def __init__(self, status_code: int, body: dict[str, Any], text: str = "") -> None:
+            self.status_code = status_code
+            self._body = body
+            self.text = text
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    responses = [
+        _FakeHttpResponse(429, {}, "slow down"),
+        _FakeHttpResponse(
+            200,
+            {
+                "choices": [{"message": {"content": valid_json}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            },
+        ),
+        _FakeHttpResponse(
+            200,
+            {
+                "choices": [{"message": {"content": "Summary text"}}],
+                "usage": {},
+            },
+        ),
+    ]
+    monkeypatch.setattr(compat_mod.httpx, "post", lambda *_a, **_kw: responses.pop(0))
+
+    provider = OpenAICompatProvider(
+        api_key="fake-key",
+        model_name="fake-compat-model",
+        base_url="https://example.invalid/v1",
+        base_delay_s=0.0,
+    )
+    plan, usage = provider.generate_structured(
+        system_prompt="sys",
+        user_prompt="usr",
+        response_model=AnalysisPlan,
+        timeout_s=5,
+    )
+    assert plan.intent == "unanswerable"
+    assert usage.total_tokens == 15
+
+    txt, _ = provider.generate_text(system_prompt="sys", user_prompt="usr", timeout_s=5)
+    assert txt == "Summary text"
+
+    def _raise_timeout(*_a: Any, **_kw: Any) -> Any:
+        raise httpx.ReadTimeout("timeout")
+
+    monkeypatch.setattr(compat_mod.httpx, "post", _raise_timeout)
+    with pytest.raises(GatewayTimeoutError):
+        provider.generate_text(system_prompt="sys", user_prompt="usr", timeout_s=5)
+
+    settings = Settings(_env_file=None, llm_provider="unknown")
+    assert settings.llm_provider == "unknown"

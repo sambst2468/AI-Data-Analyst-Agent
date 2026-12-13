@@ -9,10 +9,12 @@ from fastapi import APIRouter, FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import Engine
 
+from app.api.ask import router as ask_router
 from app.api.datasets import router as datasets_router
 from app.api.health import router as health_router
 from app.config import Settings, get_settings
 from app.errors import register_exception_handlers
+from app.execution.pandas_executor import check_windows_job_support
 from app.logging_config import configure_logging, reset_request_id, set_request_id
 from app.storage.db import create_sqlite_engine, init_db
 from app.storage.files import get_metadata_db_path
@@ -31,6 +33,8 @@ def _resolve_request_id(raw_header: str | None) -> str:
 @asynccontextmanager
 async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     settings: Settings = application.state.settings
+    if settings.enable_pandas_engine:
+        check_windows_job_support()
     engine = create_sqlite_engine(get_metadata_db_path(settings.data_dir))
     init_db(engine)
     application.state.db_engine = engine
@@ -94,6 +98,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     api_v1 = APIRouter(prefix="/api/v1")
     api_v1.include_router(health_router)
     api_v1.include_router(datasets_router)
+    api_v1.include_router(ask_router)
     application.include_router(api_v1)
 
     return application

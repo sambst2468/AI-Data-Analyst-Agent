@@ -22,3 +22,11 @@
 1. **Phase 2 dependency**: Added `sqlglot` to `pyproject.toml` and recompiled `requirements.lock`.
 2. **SQL ASCII & literal separation**: SQL keywords, identifiers, table names, and function names must be ASCII (blocking Unicode lookalikes), while single-quoted string literals may contain Unicode (such as `'München'`).
 3. **Pandas worker isolation on Windows**: Uses `multiprocessing.get_context("spawn")` with `os.environ.clear()` and minimal `__builtins__`, synchronized via a start event so the parent process attaches a Win32 Job Object (`JOB_OBJECT_LIMIT_PROCESS_MEMORY` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before user Pandas code runs. On POSIX, `resource.setrlimit(RLIMIT_AS)` is applied inside the worker.
+
+## Phase 3
+
+1. **Phase 3 dependencies**: Added `google-genai`, `plotly`, and runtime `httpx` to `pyproject.toml`, and regenerated `requirements.lock` with `uv pip compile`.
+2. **Non-ASCII column headers (`café_sales`)**: `_to_snake_case` applies `unicodedata.normalize("NFKD", ...)` ASCII folding before regex replacement so `"café_sales"` cleans cleanly to `"cafe_sales"` instead of `"caf_sales"`, matching the SQL validator's ASCII identifier constraint.
+3. **Pandas engine default**: Set `ENABLE_PANDAS_ENGINE=false` by default in `.env.example` and `Settings`.
+4. **LLM model configuration**: `GeminiProvider` and `OpenAICompatProvider` read `model_name` strictly from `LLM_MODEL` without hardcoding fallback model IDs.
+5. **Chart output format**: `build_chart` returns Plotly figure JSON (`json.loads(figure.to_json())`) or `None` for single-value metric cards and non-chartable table results.

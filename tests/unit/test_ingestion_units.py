@@ -119,3 +119,25 @@ def test_xlsx_size_limit_and_invalid_sheet_errors(tmp_path: Path) -> None:
     with pytest.raises(BadRequestError) as invalid_inspect:
         inspect_xlsx_sheets(b"not-zip")
     assert invalid_inspect.value.code == "INVALID_XLSX"
+
+
+def test_non_ascii_header_cafe_sales_flows_through_cleaning_to_sql(tmp_path: Path) -> None:
+    from app.execution.sql_executor import execute_sql
+    from app.storage.repository import write_dataframe_to_duckdb
+
+    raw = RawTable(
+        headers=["café_sales", "region"],
+        rows=[["150.50", "North"], ["200.00", "South"]],
+    )
+    cleaned_df, meta = clean_table(raw)
+    assert list(cleaned_df.columns) == ["cafe_sales", "region"]
+    assert meta.column_map == {"cafe_sales": "café_sales", "region": "region"}
+
+    duckdb_path = tmp_path / "cafe.duckdb"
+    write_dataframe_to_duckdb(duckdb_path, cleaned_df)
+    result = execute_sql(
+        duckdb_path,
+        "SELECT SUM(cafe_sales) AS total_sales FROM data",
+        allowed_columns=set(cleaned_df.columns),
+    )
+    assert result.rows == [[350.5]]
