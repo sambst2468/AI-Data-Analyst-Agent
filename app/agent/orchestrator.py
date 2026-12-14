@@ -21,7 +21,7 @@ from app.execution.models import CodeValidationError, ExecutionResult
 from app.execution.pandas_executor import execute_pandas
 from app.execution.sql_executor import execute_sql
 from app.llm.base import InvalidLLMOutputError, LLMProvider, LLMUsage
-from app.schemas.analytics import AnomaliesResponse
+from app.schemas.analytics import AnomaliesResponse, RenderedInsight
 from app.schemas.answer import AnswerResponse, AnswerTrace
 from app.schemas.dataset import CleaningMetadata, DatasetProfile
 from app.schemas.plan import AnalysisPlan
@@ -263,6 +263,7 @@ def ask_question(
     settings: Settings,
     repository: DatasetRepository,
     llm: LLMProvider,
+    include_insights: bool = True,
 ) -> AnswerResponse:
     """Run the question orchestration pipeline and persist the answer and trace."""
     started_at = time.perf_counter()
@@ -392,9 +393,11 @@ def ask_question(
             assumptions=selected_plan.assumptions,
         )
     elif selected_plan.intent == "summary":
-        facts = build_facts_from_profile(profile)
-        insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
-        _accumulate_usage(total_usage, ins_usage)
+        insights: list[RenderedInsight] = []
+        if include_insights:
+            facts = build_facts_from_profile(profile)
+            insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
+            _accumulate_usage(total_usage, ins_usage)
         response = AnswerResponse(
             answer_id=answer_id,
             conversation_id=resolved_conv_id,
@@ -412,9 +415,11 @@ def ask_question(
             method="iqr",
         )
         id_column = _pick_identifier_column(profile, {str(col) for col in dataframe.columns})
-        facts = build_facts_from_anomalies(anom_resp, id_column=id_column)
-        insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
-        _accumulate_usage(total_usage, ins_usage)
+        insights = []
+        if include_insights:
+            facts = build_facts_from_anomalies(anom_resp, id_column=id_column)
+            insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
+            _accumulate_usage(total_usage, ins_usage)
         flagged_rows: list[list[Any]] = []
         for res in anom_resp.results:
             for item in res.flagged:
@@ -451,9 +456,11 @@ def ask_question(
             value_column=selected_plan.value_column,
             aggregation="auto",
         )
-        facts = build_facts_from_trends(trend_resp, metric_name=selected_plan.value_column)
-        insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
-        _accumulate_usage(total_usage, ins_usage)
+        insights = []
+        if include_insights:
+            facts = build_facts_from_trends(trend_resp, metric_name=selected_plan.value_column)
+            insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
+            _accumulate_usage(total_usage, ins_usage)
         anomaly_periods = {item.period for item in trend_resp.anomalies}
         trend_rows = [
             [pt.period, pt.value, pt.trend_value, pt.period in anomaly_periods]
@@ -484,9 +491,11 @@ def ask_question(
             code=selected_plan.code,
             pii_columns=pii_columns,
         )
-        facts = build_facts_from_query(exec_result.columns, exec_result.rows, pii_columns)
-        insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
-        _accumulate_usage(total_usage, ins_usage)
+        insights = []
+        if include_insights:
+            facts = build_facts_from_query(exec_result.columns, exec_result.rows, pii_columns)
+            insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
+            _accumulate_usage(total_usage, ins_usage)
 
         warnings: list[str] = []
         if exec_result.truncated:

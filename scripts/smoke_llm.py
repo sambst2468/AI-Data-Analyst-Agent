@@ -1,12 +1,15 @@
+import argparse
 import sys
 import tempfile
 from pathlib import Path
+
+from pydantic import BaseModel
 
 from app.agent.orchestrator import ask_question
 from app.config import Settings
 from app.errors import AppError
 from app.ingestion.service import upload_dataset
-from app.llm.base import LLMProvider
+from app.llm.base import LLMProvider, LLMUsage
 from app.llm.gemini import GeminiProvider
 from app.llm.openai_compat import OpenAICompatProvider
 from app.schemas.answer import AnswerResponse
@@ -19,6 +22,44 @@ SMOKE_CASES: tuple[tuple[str, str], ...] = (
     ("sales.csv", "Is revenue trending up?"),
     ("hr.csv", "Are there any unusual salaries?"),
 )
+
+
+class _CountingLLMProvider(LLMProvider):
+    def __init__(self, inner: LLMProvider) -> None:
+        self._inner = inner
+        self.provider_name = inner.provider_name
+        self.model_name = inner.model_name
+        self.request_count = 0
+
+    def generate_structured[TModel: BaseModel](
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[TModel],
+        timeout_s: int,
+    ) -> tuple[TModel, LLMUsage]:
+        self.request_count += 1
+        return self._inner.generate_structured(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            response_model=response_model,
+            timeout_s=timeout_s,
+        )
+
+    def generate_text(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_s: int,
+    ) -> tuple[str, LLMUsage]:
+        self.request_count += 1
+        return self._inner.generate_text(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            timeout_s=timeout_s,
+        )
 
 
 def _one_line(text: str) -> str:
@@ -47,7 +88,14 @@ def _format_cell(value: object) -> str:
     return str(value)
 
 
-def _print_answer(index: int, fixture_name: str, question: str, answer: AnswerResponse) -> None:
+def _print_answer(
+    index: int,
+    fixture_name: str,
+    question: str,
+    answer: AnswerResponse,
+    *,
+    no_insights: bool = False,
+) -> None:
     print(f"[{index}] {fixture_name}: {question}", flush=True)
     print(f"  Status: {answer.status}", flush=True)
     print(f"  Code: {answer.code}", flush=True)
@@ -67,6 +115,9 @@ def _print_answer(index: int, fixture_name: str, question: str, answer: AnswerRe
         period_summary = ", ".join(flagged_periods) if flagged_periods else "none"
         print(f"  Flagged periods: {period_summary}", flush=True)
 
+    if no_insights:
+        return
+
     if answer.insights:
         print("  Insights:", flush=True)
         for insight in answer.insights:
@@ -78,21 +129,36 @@ def _print_answer(index: int, fixture_name: str, question: str, answer: AnswerRe
         print("  Insights: none", flush=True)
 
 
-def run_smoke() -> int:
-    """Run all three real LLM smoke questions against fixtures with one-line error reporting."""
+def run_smoke(*, only: int | None = None, no_insights: bool = False) -> int:
+    """Run selected real LLM smoke questions against fixtures with request count tracking."""
     settings = Settings()
     fixtures_dir = Path(__file__).resolve().parent.parent / "tests" / "fixtures"
     had_error = False
+    request_count = 0
 
     try:
+        if only is not None and not 1 <= only <= len(SMOKE_CASES):
+            print(
+                f"ERROR [INVALID_OPTION]: --only must be between 1 and {len(SMOKE_CASES)}.",
+                flush=True,
+            )
+            return 1
+
         try:
-            llm = _build_provider(settings)
+            raw_llm = _build_provider(settings)
         except AppError as exc:
             print(f"ERROR [{exc.code}]: {_one_line(exc.message)}", flush=True)
             return 1
         except Exception as exc:
             print(f"ERROR [{type(exc).__name__}]: {_one_line(str(exc))}", flush=True)
             return 1
+
+        counting_llm = _CountingLLMProvider(raw_llm)
+        cases = (
+            [(only, SMOKE_CASES[only - 1])]
+            if only is not None
+            else list(enumerate(SMOKE_CASES, start=1))
+        )
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             run_settings = settings.model_copy(update={"data_dir": Path(tmp_dir)})
@@ -101,7 +167,7 @@ def run_smoke() -> int:
             repository = DatasetRepository(engine)
             dataset_ids: dict[str, str] = {}
             try:
-                for idx, (fixture_name, question) in enumerate(SMOKE_CASES, start=1):
+                for idx, (fixture_name, question) in cases:
                     try:
                         if fixture_name not in dataset_ids:
                             fixture_bytes = (fixtures_dir / fixture_name).read_bytes()
@@ -120,9 +186,16 @@ def run_smoke() -> int:
                             conversation_id=None,
                             settings=run_settings,
                             repository=repository,
-                            llm=llm,
+                            llm=counting_llm,
+                            include_insights=not no_insights,
                         )
-                        _print_answer(idx, fixture_name, question, answer)
+                        _print_answer(
+                            idx,
+                            fixture_name,
+                            question,
+                            answer,
+                            no_insights=no_insights,
+                        )
                     except AppError as exc:
                         had_error = True
                         print(f"[{idx}] ERROR [{exc.code}]: {_one_line(exc.message)}", flush=True)
@@ -133,12 +206,40 @@ def run_smoke() -> int:
                             flush=True,
                         )
             finally:
+                request_count = counting_llm.request_count
                 engine.dispose()
     finally:
+        print(f"LLM requests used: {request_count}", flush=True)
         print("done", flush=True)
 
     return 1 if had_error else 0
 
 
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse command-line options for the real-LLM smoke script."""
+    parser = argparse.ArgumentParser(
+        description="Run smoke questions against sample fixtures using the configured LLM.",
+    )
+    parser.add_argument(
+        "--only",
+        type=int,
+        choices=range(1, len(SMOKE_CASES) + 1),
+        default=None,
+        help="Run only question N (1, 2, or 3).",
+    )
+    parser.add_argument(
+        "--no-insights",
+        action="store_true",
+        help="Skip the LLM insight-writing call and print deterministic text and code only.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for scripts/smoke_llm.py."""
+    args = parse_args(argv)
+    return run_smoke(only=args.only, no_insights=args.no_insights)
+
+
 if __name__ == "__main__":
-    sys.exit(run_smoke())
+    sys.exit(main())

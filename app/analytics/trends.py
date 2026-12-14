@@ -278,15 +278,23 @@ def detect_trends(
         for p, v, exp_v in zip(periods, values, expected_vals.tolist(), strict=True)
     ]
 
+    metric_words = [part for part in value_column.strip().split("_") if part]
+    metric_phrase = " ".join(metric_words) or value_column
+    metric_title = metric_phrase.capitalize()
+    metric_lower = metric_phrase.lower()
+    p_str = "p < 0.001" if p_value < 0.001 else f"p = {p_value:.3f}".rstrip("0").rstrip(".")
+    period_unit = chosen_agg if len(periods) == 1 else f"{chosen_agg}s"
+
     if direction == "no_clear_trend":
         text = (
-            f"No clear trend detected in {value_column} across {len(periods)} {chosen_agg} "
-            f"periods (Theil-Sen slope {slope:g}, p={p_value:.4g})."
+            f"No clear trend in {metric_lower} over {len(periods)} {period_unit} "
+            f"(not statistically significant, {p_str})."
         )
     else:
+        change_val = abs(slope)
         text = (
-            f"{value_column} shows an {direction} trend across {len(periods)} {chosen_agg} "
-            f"periods (Theil-Sen slope {slope:g} per {chosen_agg}, p={p_value:.4g})."
+            f"{metric_title} is {direction} by about {change_val:g} per {chosen_agg} "
+            f"over {len(periods)} {period_unit} (statistically significant, {p_str})."
         )
 
     return TrendsResponse(

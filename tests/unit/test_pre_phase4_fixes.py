@@ -161,11 +161,12 @@ def test_smoke_llm_prints_one_line_error_without_traceback(
     captured = capsys.readouterr()
     assert exit_code == 1
     lines = [line for line in captured.out.strip().splitlines() if line]
-    assert len(lines) == 4
+    assert len(lines) == 5
     assert lines[0].startswith("[1] ERROR [LLM_FAILURE]: 503 UNAVAILABLE high demand")
     assert lines[1].startswith("[2] ERROR [LLM_FAILURE]: 503 UNAVAILABLE high demand")
     assert lines[2].startswith("[3] ERROR [LLM_FAILURE]: 503 UNAVAILABLE high demand")
-    assert lines[3] == "done"
+    assert lines[3] == "LLM requests used: 3"
+    assert lines[4] == "done"
     assert "Traceback" not in captured.out
 
     def _bad_provider(_settings: Settings) -> Any:
@@ -176,7 +177,11 @@ def test_smoke_llm_prints_one_line_error_without_traceback(
     init_out = capsys.readouterr().out
     init_lines = [line for line in init_out.strip().splitlines() if line]
     assert init_exit_code == 1
-    assert init_lines == ["ERROR [RuntimeError]: Missing API config details", "done"]
+    assert init_lines == [
+        "ERROR [RuntimeError]: Missing API config details",
+        "LLM requests used: 0",
+        "done",
+    ]
     assert "Traceback" not in init_out
 
 
@@ -236,11 +241,113 @@ def test_smoke_llm_runs_three_questions_and_reports_insight_source(
     assert "[3] hr.csv: Are there any unusual salaries?" in captured.out
     assert "Flagged rows: E007=500000, E099=500000, E150=500000" in captured.out
     assert "[model] (observation)" in captured.out
-    assert "[fallback] (observation)" in captured.out
+    assert "[fallback] (observation) The analysis covers 24 periods." in captured.out
+    assert "[fallback] (observation) An unusual value occurred in 2025-06." in captured.out
     assert "[model] (risk)" in captured.out
     assert "Text:" in captured.out
     assert "Code:" in captured.out
-    assert captured.out.strip().splitlines()[-1] == "done"
+    lines = captured.out.strip().splitlines()
+    assert lines[-2] == "LLM requests used: 7"
+    assert lines[-1] == "done"
+
+
+def test_smoke_llm_only_and_no_insights_options(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from app.schemas.analytics import InsightDraft, InsightList
+    from scripts import smoke_llm
+
+    only_llm = FakeLLM(
+        structured_responses=[
+            AnalysisPlan(intent="trend", date_column="date", value_column="revenue"),
+        ],
+        insight_responses=[
+            InsightList(
+                insights=[
+                    InsightDraft(
+                        type="observation",
+                        template="Period count is {f1}.",
+                        fact_ids=["f1"],
+                    )
+                ]
+            ),
+        ],
+    )
+    monkeypatch.setattr(smoke_llm, "_build_provider", lambda _s: only_llm)
+    exit_only = smoke_llm.main(["--only", "2"])
+    out_only = capsys.readouterr().out
+    assert exit_only == 0
+    assert "[2] sales.csv: Is revenue trending up?" in out_only
+    assert "[1]" not in out_only
+    assert "[3]" not in out_only
+    assert (
+        "Revenue is increasing by about 50 per month over 24 months "
+        "(statistically significant, p < 0.001)."
+    ) in out_only
+    assert "LLM requests used: 2" in out_only
+    assert out_only.strip().splitlines()[-1] == "done"
+
+    no_insights_llm = FakeLLM(
+        structured_responses=[
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code=(
+                    "SELECT department, "
+                    "ROUND(AVG(CASE WHEN attrition = 'Yes' THEN 1.0 ELSE 0.0 END), 4) "
+                    "AS attrition_rate "
+                    "FROM data GROUP BY department ORDER BY attrition_rate DESC"
+                ),
+            ),
+            AnalysisPlan(intent="trend", date_column="date", value_column="revenue"),
+            AnalysisPlan(intent="anomaly", columns=["salary"]),
+        ]
+    )
+    monkeypatch.setattr(smoke_llm, "_build_provider", lambda _s: no_insights_llm)
+    exit_no_ins = smoke_llm.main(["--no-insights"])
+    out_no_ins = capsys.readouterr().out
+    assert exit_no_ins == 0
+    assert "Insights:" not in out_no_ins
+    assert "[1] hr.csv:" in out_no_ins
+    assert "[2] sales.csv:" in out_no_ins
+    assert "[3] hr.csv:" in out_no_ins
+    assert "LLM requests used: 3" in out_no_ins
+    assert out_no_ins.strip().splitlines()[-1] == "done"
+
+    combined_llm = FakeLLM(
+        structured_responses=[
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code=(
+                    "SELECT department, "
+                    "ROUND(AVG(CASE WHEN attrition = 'Yes' THEN 1.0 ELSE 0.0 END), 4) "
+                    "AS attrition_rate "
+                    "FROM data GROUP BY department ORDER BY attrition_rate DESC"
+                ),
+            ),
+        ]
+    )
+    monkeypatch.setattr(smoke_llm, "_build_provider", lambda _s: combined_llm)
+    exit_comb = smoke_llm.main(["--only", "1", "--no-insights"])
+    out_comb = capsys.readouterr().out
+    assert exit_comb == 0
+    assert "Text: Sales has the highest attrition rate at 30.0%." in out_comb
+    assert "Code: SELECT department" in out_comb
+    assert "Insights:" not in out_comb
+    assert "[2]" not in out_comb
+    assert "LLM requests used: 1" in out_comb
+    assert out_comb.strip().splitlines()[-1] == "done"
+
+    bad_exit = smoke_llm.run_smoke(only=99)
+    bad_out = capsys.readouterr().out
+    assert bad_exit == 1
+    assert bad_out.strip().splitlines() == [
+        "ERROR [INVALID_OPTION]: --only must be between 1 and 3.",
+        "LLM requests used: 0",
+        "done",
+    ]
 
 
 def test_orchestrator_uncovered_branches_sheet_pandas_truncated_and_intents(
@@ -393,4 +500,4 @@ def test_orchestrator_uncovered_branches_sheet_pandas_truncated_and_intents(
             json={"question": "What is the revenue trend?"},
         )
         assert trend_resp.status_code == 200
-        assert "increasing trend" in trend_resp.json()["text"]
+        assert "is increasing" in trend_resp.json()["text"]

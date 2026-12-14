@@ -14,6 +14,7 @@ from app.analytics.facts import (
     format_fact_value,
 )
 from app.analytics.insights import (
+    build_deterministic_insights,
     generate_grounded_insights,
     render_insight,
     verify_insight_template,
@@ -96,6 +97,10 @@ def test_N02_sales_csv_trend_slope_50_and_p_below_0_05(tmp_path: Path) -> None:
         assert data["p_value"] < 0.05
         assert data["aggregation"] == "month"
         assert data["chart"] is not None
+        assert (
+            data["text"] == "Revenue is increasing by about 50 per month over 24 months "
+            "(statistically significant, p < 0.001)."
+        )
 
 
 def test_N03_sales_csv_time_anomalies_only_2025_06_with_mad_zero_fallback(
@@ -416,6 +421,11 @@ def test_fact_labels_lowercase_plain_language_and_include_flagged_period_labels(
         {item.id: item for item in trend_facts},
     )
     assert "2025-06" in rendered.text
+
+    fallback_insights = build_deterministic_insights(trend_facts)
+    fallback_texts = [item.text for item in fallback_insights]
+    assert "The analysis covers 24 periods." in fallback_texts
+    assert "An unusual value occurred in 2025-06." in fallback_texts
 
     profile_facts = build_facts_from_profile(sales_prof)
     for fact in profile_facts:

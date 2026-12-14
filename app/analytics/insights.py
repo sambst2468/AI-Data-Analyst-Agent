@@ -105,6 +105,41 @@ def render_insight(
     )
 
 
+def _fallback_template_for_fact(fact: FactItem) -> str:
+    label = fact.label.lower()
+    fid = fact.id
+    if label == "analyzed periods":
+        return f"The analysis covers {{{fid}}} periods."
+    if " change per " in label:
+        return f"The {{{fid}_label}} averages about {{{fid}}}."
+    if label == "trend significance p-value":
+        return f"The chance this pattern occurred randomly is {{{fid}}}."
+    if label == "unusual periods detected":
+        noun = "period" if fact.value == 1 else "periods"
+        return f"Detected {{{fid}}} unusual {noun}."
+    if label == "unusual period":
+        return f"An unusual value occurred in {{{fid}}}."
+    if label == "unusual periods":
+        return f"Unusual values occurred in {{{fid}}}."
+    if label.startswith("unusual values in "):
+        return f"Detected {{{fid}}} {{{fid}_label}}."
+    if label.startswith("normal "):
+        return f"The {{{fid}_label}} is {{{fid}}}."
+    if label.startswith("flagged "):
+        return f"Flagged entries include {{{fid}}}."
+    if label == "row count":
+        return f"The dataset contains {{{fid}}} rows."
+    if label == "column count":
+        return f"The dataset has {{{fid}}} columns."
+    if label == "exact duplicate rows":
+        return f"Found {{{fid}}} exact duplicate rows."
+    if label.startswith("average "):
+        return f"The {{{fid}_label}} is {{{fid}}}."
+    if label == "returned rows":
+        return f"The query returned {{{fid}}} rows."
+    return f"{{{fid}_label}} is {{{fid}}}."
+
+
 def build_deterministic_insights(facts: list[FactItem]) -> list[RenderedInsight]:
     """Build safe deterministic insight sentences from computed facts."""
     facts_by_id = {fact.id: fact for fact in facts}
@@ -112,7 +147,7 @@ def build_deterministic_insights(facts: list[FactItem]) -> list[RenderedInsight]
     for fact in facts[:5]:
         draft = InsightDraft(
             type="observation",
-            template=f"{{{fact.id}_label}} is {{{fact.id}}}.",
+            template=_fallback_template_for_fact(fact),
             fact_ids=[fact.id],
         )
         item = render_insight(draft, facts_by_id, source="fallback")
