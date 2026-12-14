@@ -1,9 +1,11 @@
+import asyncio
 import logging
 import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from datetime import datetime
 
 from fastapi import APIRouter, FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,12 +15,16 @@ from app.api.analyze import router as analyze_router
 from app.api.ask import router as ask_router
 from app.api.datasets import router as datasets_router
 from app.api.health import router as health_router
+from app.api.rate_limit import SlidingWindowRateLimiter
+from app.api.reports import router as reports_router
 from app.config import Settings, get_settings
 from app.errors import register_exception_handlers
 from app.execution.pandas_executor import check_windows_job_support
 from app.logging_config import configure_logging, reset_request_id, set_request_id
 from app.storage.db import create_sqlite_engine, init_db
 from app.storage.files import get_metadata_db_path
+from app.storage.repository import DatasetRepository
+from app.storage.retention import cleanup_expired_datasets
 
 logger = logging.getLogger("app.http")
 
@@ -31,6 +37,25 @@ def _resolve_request_id(raw_header: str | None) -> str:
     return uuid.uuid4().hex
 
 
+async def _periodic_retention_loop(
+    repository: DatasetRepository,
+    settings: Settings,
+    interval_s: float,
+    clock: Callable[[], datetime] | None,
+) -> None:
+    while True:
+        await asyncio.sleep(interval_s)
+        try:
+            cleanup_expired_datasets(
+                repository,
+                settings.data_dir,
+                retention_hours=settings.retention_hours,
+                now_fn=clock,
+            )
+        except Exception:
+            logger.exception("Periodic retention cleanup failed")
+
+
 @asynccontextmanager
 async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     settings: Settings = application.state.settings
@@ -39,9 +64,24 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     engine = create_sqlite_engine(get_metadata_db_path(settings.data_dir))
     init_db(engine)
     application.state.db_engine = engine
+    repository = DatasetRepository(engine)
+    clock: Callable[[], datetime] | None = getattr(application.state, "retention_clock", None)
+    cleanup_expired_datasets(
+        repository,
+        settings.data_dir,
+        retention_hours=settings.retention_hours,
+        now_fn=clock,
+    )
+    interval_s = float(getattr(application.state, "retention_interval_s", 300.0))
+    cleanup_task = asyncio.create_task(
+        _periodic_retention_loop(repository, settings, interval_s, clock)
+    )
     try:
         yield
     finally:
+        cleanup_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup_task
         stored_engine: Engine | None = getattr(application.state, "db_engine", None)
         if stored_engine is not None:
             stored_engine.dispose()
@@ -58,6 +98,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=_lifespan,
     )
     application.state.settings = resolved_settings
+    application.state.rate_limiter = SlidingWindowRateLimiter(limit=20, window_s=60.0)
 
     application.add_middleware(
         CORSMiddleware,
@@ -101,6 +142,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     api_v1.include_router(datasets_router)
     api_v1.include_router(ask_router)
     api_v1.include_router(analyze_router)
+    api_v1.include_router(reports_router)
     application.include_router(api_v1)
 
     return application

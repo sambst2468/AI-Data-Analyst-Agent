@@ -26,6 +26,8 @@ dependencies = [
     "plotly>=6.0.0",
     "scipy>=1.14.0",
     "scikit-learn>=1.5.0",
+    "reportlab>=4.2.0",
+    "kaleido>=1.0.0",
 ]
 
 [project.optional-dependencies]
@@ -37,6 +39,7 @@ dev = [
     "pandas-stubs>=2.2.0",
     "types-openpyxl>=3.1.5",
     "pip-audit>=2.8.0",
+    "pypdf>=5.0.0",
 ]
 
 [tool.setuptools.packages.find]
@@ -57,7 +60,7 @@ warn_unused_configs = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["plotly", "plotly.*", "scipy", "scipy.*", "sklearn.*"]
+module = ["plotly", "plotly.*", "scipy", "scipy.*", "sklearn.*", "reportlab", "reportlab.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

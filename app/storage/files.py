@@ -53,6 +53,14 @@ def get_duckdb_path(data_dir: Path, dataset_id: str) -> Path:
     return ensure_within_dir(duckdb_dir, duckdb_dir / f"{safe_id}.duckdb")
 
 
+def get_report_path(data_dir: Path, report_id: str) -> Path:
+    """Build a contained server-side path for a generated PDF report."""
+    safe_id = validate_dataset_id(report_id)
+    ensure_data_dirs(data_dir)
+    reports_dir = data_dir / "reports"
+    return ensure_within_dir(reports_dir, reports_dir / f"{safe_id}.pdf")
+
+
 def get_metadata_db_path(data_dir: Path) -> Path:
     """Build the SQLite metadata database path inside data_dir."""
     data_dir.mkdir(parents=True, exist_ok=True)

@@ -4,6 +4,7 @@ from typing import Annotated
 from fastapi import Depends, Header, Request
 from sqlalchemy import Engine
 
+from app.api.rate_limit import SlidingWindowRateLimiter
 from app.config import Settings
 from app.errors import UnauthorizedError, UpstreamLLMError
 from app.llm.base import LLMProvider
@@ -38,6 +39,15 @@ def get_dataset_repository(
     return DatasetRepository(engine)
 
 
+def get_rate_limiter(request: Request) -> SlidingWindowRateLimiter:
+    """Return or lazily initialize the per-app sliding window rate limiter."""
+    limiter: SlidingWindowRateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+    if limiter is None:
+        limiter = SlidingWindowRateLimiter()
+        request.app.state.rate_limiter = limiter
+    return limiter
+
+
 def require_session_and_api_key(
     settings: Annotated[Settings, Depends(get_app_settings)],
     x_api_key: Annotated[str | None, Header(alias="X-API-Key")] = None,
@@ -53,6 +63,15 @@ def require_session_and_api_key(
         raise UnauthorizedError("Missing or invalid X-Session-ID header.", code="MISSING_SESSION")
 
     return x_session_id.strip()
+
+
+def enforce_ask_rate_limit(
+    session_id: Annotated[str, Depends(require_session_and_api_key)],
+    limiter: Annotated[SlidingWindowRateLimiter, Depends(get_rate_limiter)],
+) -> str:
+    """Enforce per-session rate limits for /ask requests."""
+    limiter.check_and_record(session_id)
+    return session_id
 
 
 def get_llm_provider(

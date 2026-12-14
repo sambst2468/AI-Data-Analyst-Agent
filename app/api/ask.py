@@ -4,10 +4,10 @@ from fastapi import APIRouter, Depends
 
 from app.agent.orchestrator import ask_question
 from app.api.dependencies import (
+    enforce_ask_rate_limit,
     get_app_settings,
     get_dataset_repository,
     get_llm_provider,
-    require_session_and_api_key,
 )
 from app.config import Settings
 from app.llm.base import LLMProvider
@@ -21,7 +21,7 @@ router = APIRouter(prefix="/datasets", tags=["ask"])
 async def ask_dataset_endpoint(
     dataset_id: str,
     payload: AskRequest,
-    session_id: Annotated[str, Depends(require_session_and_api_key)],
+    session_id: Annotated[str, Depends(enforce_ask_rate_limit)],
     settings: Annotated[Settings, Depends(get_app_settings)],
     repository: Annotated[DatasetRepository, Depends(get_dataset_repository)],
     llm: Annotated[LLMProvider, Depends(get_llm_provider)],
@@ -41,7 +41,7 @@ async def ask_dataset_endpoint(
 @router.get("/{dataset_id}/answers", response_model=AnswerHistoryResponse)
 async def list_answers_endpoint(
     dataset_id: str,
-    session_id: Annotated[str, Depends(require_session_and_api_key)],
+    session_id: Annotated[str, Depends(enforce_ask_rate_limit)],
     repository: Annotated[DatasetRepository, Depends(get_dataset_repository)],
 ) -> AnswerHistoryResponse:
     """Return persisted answers for a dataset, oldest first."""

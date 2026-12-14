@@ -226,6 +226,120 @@ class DatasetRepository:
             (rec.question, AnswerResponse.model_validate_json(rec.response_json)) for rec in records
         ]
 
+    def get_answers_by_ids(
+        self,
+        dataset_id: str,
+        session_id: str,
+        answer_ids: list[str],
+    ) -> list[AnswerHistoryItem]:
+        """Return selected answers for dataset_id owned by session_id, preserving order."""
+        self.get_dataset(dataset_id, session_id)
+        unique_ids = list(dict.fromkeys(answer_ids))
+        with self._session_factory() as db_session:
+            stmt = select(AnswerRecord).where(
+                AnswerRecord.dataset_id == dataset_id,
+                AnswerRecord.id.in_(unique_ids),
+            )
+            records = list(db_session.scalars(stmt))
+        by_id = {
+            rec.id: AnswerHistoryItem(
+                answer_id=rec.id,
+                conversation_id=rec.conversation_id,
+                question=rec.question,
+                response=AnswerResponse.model_validate_json(rec.response_json),
+                created_at=rec.created_at.isoformat(),
+            )
+            for rec in records
+        }
+        missing = [aid for aid in unique_ids if aid not in by_id]
+        if missing:
+            raise NotFoundError(
+                f"Answer(s) not found for dataset: {', '.join(missing)}.",
+                code="ANSWER_NOT_FOUND",
+            )
+        return [by_id[aid] for aid in unique_ids]
+
+    def save_report(self, report_id: str, dataset_id: str, path: str) -> ReportRecord:
+        """Persist metadata for a generated PDF report."""
+        record = ReportRecord(
+            id=report_id,
+            dataset_id=dataset_id,
+            path=path,
+            created_at=datetime.now(UTC),
+        )
+        with self._session_factory() as db_session:
+            db_session.add(record)
+            db_session.commit()
+            db_session.refresh(record)
+        return record
+
+    def get_report_for_session(self, report_id: str, session_id: str) -> ReportRecord:
+        """Return a ReportRecord owned by session_id or raise NotFoundError."""
+        with self._session_factory() as db_session:
+            stmt = (
+                select(ReportRecord)
+                .join(DatasetRecord, ReportRecord.dataset_id == DatasetRecord.id)
+                .where(
+                    ReportRecord.id == report_id,
+                    DatasetRecord.session_id == session_id,
+                )
+            )
+            record = db_session.scalar(stmt)
+        if record is None:
+            raise NotFoundError("Report not found.", code="REPORT_NOT_FOUND")
+        return record
+
+    def list_expired_datasets(self, cutoff_utc: datetime) -> list[tuple[str, str, str]]:
+        """Return (dataset_id, session_id, file_ext) for datasets older than cutoff_utc."""
+        normalized_cutoff = (
+            cutoff_utc.replace(tzinfo=UTC)
+            if cutoff_utc.tzinfo is None
+            else cutoff_utc.astimezone(UTC)
+        )
+        with self._session_factory() as db_session:
+            stmt = select(
+                DatasetRecord.id,
+                DatasetRecord.session_id,
+                DatasetRecord.file_ext,
+                DatasetRecord.created_at,
+            )
+            rows = list(db_session.execute(stmt).all())
+        expired: list[tuple[str, str, str]] = []
+        for dataset_id, session_id, file_ext, created_at in rows:
+            created_utc = (
+                created_at.replace(tzinfo=UTC)
+                if created_at.tzinfo is None
+                else created_at.astimezone(UTC)
+            )
+            if created_utc <= normalized_cutoff:
+                expired.append((str(dataset_id), str(session_id), str(file_ext)))
+        return expired
+
+    def purge_expired_reports(self, cutoff_utc: datetime) -> list[str]:
+        """Delete report records older than cutoff_utc and return their file paths."""
+        normalized_cutoff = (
+            cutoff_utc.replace(tzinfo=UTC)
+            if cutoff_utc.tzinfo is None
+            else cutoff_utc.astimezone(UTC)
+        )
+        with self._session_factory() as db_session:
+            records = list(db_session.scalars(select(ReportRecord)))
+            expired_ids: list[str] = []
+            expired_paths: list[str] = []
+            for rec in records:
+                created_utc = (
+                    rec.created_at.replace(tzinfo=UTC)
+                    if rec.created_at.tzinfo is None
+                    else rec.created_at.astimezone(UTC)
+                )
+                if created_utc <= normalized_cutoff:
+                    expired_ids.append(rec.id)
+                    expired_paths.append(rec.path)
+            if expired_ids:
+                db_session.execute(delete(ReportRecord).where(ReportRecord.id.in_(expired_ids)))
+                db_session.commit()
+        return expired_paths
+
 
 def rebuild_duckdb_table(data_dir: Path, dataset_id: str, dataframe: pd.DataFrame) -> None:
     """Replace the DuckDB data table cleanly for a dataset."""
