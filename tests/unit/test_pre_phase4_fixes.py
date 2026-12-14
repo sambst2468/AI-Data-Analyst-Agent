@@ -165,7 +165,7 @@ def test_smoke_llm_prints_one_line_error_without_traceback(
     assert lines[0].startswith("[1] ERROR [LLM_FAILURE]: 503 UNAVAILABLE high demand")
     assert lines[1].startswith("[2] ERROR [LLM_FAILURE]: 503 UNAVAILABLE high demand")
     assert lines[2].startswith("[3] ERROR [LLM_FAILURE]: 503 UNAVAILABLE high demand")
-    assert lines[3] == "LLM requests used: 3"
+    assert lines[3] == "LLM requests used: 3 (attempts: 3, repairs: 0, retries: 0)"
     assert lines[4] == "done"
     assert "Traceback" not in captured.out
 
@@ -179,7 +179,7 @@ def test_smoke_llm_prints_one_line_error_without_traceback(
     assert init_exit_code == 1
     assert init_lines == [
         "ERROR [RuntimeError]: Missing API config details",
-        "LLM requests used: 0",
+        "LLM requests used: 0 (attempts: 0, repairs: 0, retries: 0)",
         "done",
     ]
     assert "Traceback" not in init_out
@@ -247,7 +247,7 @@ def test_smoke_llm_runs_three_questions_and_reports_insight_source(
     assert "Text:" in captured.out
     assert "Code:" in captured.out
     lines = captured.out.strip().splitlines()
-    assert lines[-2] == "LLM requests used: 7"
+    assert lines[-2] == "LLM requests used: 7 (attempts: 7, repairs: 0, retries: 0)"
     assert lines[-1] == "done"
 
 
@@ -285,7 +285,7 @@ def test_smoke_llm_only_and_no_insights_options(
         "Revenue is increasing by about 50 per month over 24 months "
         "(statistically significant, p < 0.001)."
     ) in out_only
-    assert "LLM requests used: 2" in out_only
+    assert "LLM requests used: 2 (attempts: 2, repairs: 0, retries: 0)" in out_only
     assert out_only.strip().splitlines()[-1] == "done"
 
     no_insights_llm = FakeLLM(
@@ -312,7 +312,7 @@ def test_smoke_llm_only_and_no_insights_options(
     assert "[1] hr.csv:" in out_no_ins
     assert "[2] sales.csv:" in out_no_ins
     assert "[3] hr.csv:" in out_no_ins
-    assert "LLM requests used: 3" in out_no_ins
+    assert "LLM requests used: 3 (attempts: 3, repairs: 0, retries: 0)" in out_no_ins
     assert out_no_ins.strip().splitlines()[-1] == "done"
 
     combined_llm = FakeLLM(
@@ -337,7 +337,7 @@ def test_smoke_llm_only_and_no_insights_options(
     assert "Code: SELECT department" in out_comb
     assert "Insights:" not in out_comb
     assert "[2]" not in out_comb
-    assert "LLM requests used: 1" in out_comb
+    assert "LLM requests used: 1 (attempts: 1, repairs: 0, retries: 0)" in out_comb
     assert out_comb.strip().splitlines()[-1] == "done"
 
     bad_exit = smoke_llm.run_smoke(only=99)
@@ -345,9 +345,61 @@ def test_smoke_llm_only_and_no_insights_options(
     assert bad_exit == 1
     assert bad_out.strip().splitlines() == [
         "ERROR [INVALID_OPTION]: --only must be between 1 and 3.",
-        "LLM requests used: 0",
+        "LLM requests used: 0 (attempts: 0, repairs: 0, retries: 0)",
         "done",
     ]
+
+
+def test_smoke_llm_separates_attempts_repairs_and_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from app.agent.prompts import PLANNER_PROMPT_VERSION, PLANNER_SYSTEM_PROMPT
+    from scripts import smoke_llm
+
+    assert PLANNER_PROMPT_VERSION == "v1.1"
+    assert "intent=anomaly" in PLANNER_SYSTEM_PROMPT
+    assert "intent=trend" in PLANNER_SYSTEM_PROMPT
+    assert "intent=summary" in PLANNER_SYSTEM_PROMPT
+
+    repair_llm = FakeLLM(
+        structured_responses=[
+            AnalysisPlan(intent="query", engine="sql", code="SELECT missing_col FROM data"),
+            AnalysisPlan(intent="anomaly", columns=["salary"]),
+        ]
+    )
+    monkeypatch.setattr(smoke_llm, "_build_provider", lambda _s: repair_llm)
+    exit_repair = smoke_llm.main(["--only", "3", "--no-insights"])
+    out_repair = capsys.readouterr().out
+    assert exit_repair == 0
+    assert "LLM calls: attempts=2, repairs=1, retries=0" in out_repair
+    assert "LLM requests used: 2 (attempts: 2, repairs: 1, retries: 0)" in out_repair
+
+    retry_llm = FakeLLM(
+        structured_responses=[
+            RetryableProviderError(503, "High demand"),
+            RetryableProviderError(503, "High demand"),
+            AnalysisPlan(intent="anomaly", columns=["salary"]),
+        ]
+    )
+    monkeypatch.setattr(smoke_llm, "_build_provider", lambda _s: retry_llm)
+    exit_retry = smoke_llm.main(["--only", "3", "--no-insights"])
+    out_retry = capsys.readouterr().out
+    assert exit_retry == 0
+    assert "LLM calls: attempts=1, repairs=0, retries=2" in out_retry
+    assert "LLM requests used: 3 (attempts: 1, repairs: 0, retries: 2)" in out_retry
+
+    clean_llm = FakeLLM(
+        structured_responses=[
+            AnalysisPlan(intent="anomaly", columns=["salary"]),
+        ]
+    )
+    monkeypatch.setattr(smoke_llm, "_build_provider", lambda _s: clean_llm)
+    exit_clean = smoke_llm.main(["--only", "3", "--no-insights"])
+    out_clean = capsys.readouterr().out
+    assert exit_clean == 0
+    assert "LLM calls: attempts=1, repairs=0, retries=0" in out_clean
+    assert "LLM requests used: 1 (attempts: 1, repairs: 0, retries: 0)" in out_clean
 
 
 def test_orchestrator_uncovered_branches_sheet_pandas_truncated_and_intents(

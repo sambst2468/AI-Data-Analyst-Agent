@@ -39,12 +39,14 @@ class FakeLLM:
         insight_responses: Sequence[FakeResponseItem] | None = None,
         model_name: str = "fake-model",
         max_retries: int = 2,
+        on_retry: Callable[[], None] | None = None,
     ) -> None:
         self.model_name = model_name
         self._structured_queue = list(structured_responses)
         self._text_queue = list(text_responses)
         self._insight_queue = list(insight_responses) if insight_responses is not None else None
         self._max_retries = max_retries
+        self.on_retry = on_retry
         self.calls: list[CapturedLLMCall] = []
 
     def _pop_structured_item(self, response_model: type[TModel]) -> FakeResponseItem:
@@ -105,7 +107,12 @@ class FakeLLM:
                     raise InvalidLLMOutputError(f"Invalid JSON output: {exc}") from exc
             raise InvalidLLMOutputError("Unsupported FakeLLM response type.")
 
-        return run_with_retries(_invoke, max_retries=self._max_retries, base_delay_s=0.0)
+        return run_with_retries(
+            _invoke,
+            max_retries=self._max_retries,
+            base_delay_s=0.0,
+            on_retry=self.on_retry,
+        )
 
     def generate_text(
         self,
@@ -139,4 +146,9 @@ class FakeLLM:
             text = item(system_prompt, user_prompt) if callable(item) else item
             return text, LLMUsage(prompt_tokens=50, completion_tokens=20, total_tokens=70)
 
-        return run_with_retries(_invoke, max_retries=self._max_retries, base_delay_s=0.0)
+        return run_with_retries(
+            _invoke,
+            max_retries=self._max_retries,
+            base_delay_s=0.0,
+            on_retry=self.on_retry,
+        )

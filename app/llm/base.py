@@ -67,6 +67,7 @@ def run_with_retries[TResult](
     max_503_retries: int = 3,
     base_delay_s: float = 0.5,
     sleep_fn: Callable[[float], None] = time.sleep,
+    on_retry: Callable[[], None] | None = None,
 ) -> TResult:
     """Execute operation with exponential backoff retries (up to 4 total tries on 503)."""
     last_error: RetryableProviderError | None = None
@@ -79,6 +80,8 @@ def run_with_retries[TResult](
             allowed_retries = max_503_retries if exc.status_code == 503 else max_retries
             if attempt >= allowed_retries:
                 break
+            if on_retry is not None:
+                on_retry()
             if base_delay_s > 0:
                 sleep_fn(base_delay_s * (2**attempt))
         except GatewayTimeoutError:

@@ -31,6 +31,7 @@ class OpenAICompatProvider:
         max_retries: int = 2,
         base_delay_s: float = 0.5,
         sleep_fn: Callable[[float], None] = time.sleep,
+        on_retry: Callable[[], None] | None = None,
     ) -> None:
         self._api_key = api_key
         self.model_name = model_name.strip()
@@ -38,6 +39,7 @@ class OpenAICompatProvider:
         self._max_retries = max_retries
         self._base_delay_s = base_delay_s
         self._sleep_fn = sleep_fn
+        self.on_retry = on_retry
 
     def _post_chat(
         self,
@@ -84,6 +86,7 @@ class OpenAICompatProvider:
             max_retries=self._max_retries,
             base_delay_s=self._base_delay_s,
             sleep_fn=self._sleep_fn,
+            on_retry=self.on_retry,
         )
 
     @staticmethod

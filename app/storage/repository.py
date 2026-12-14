@@ -173,6 +173,15 @@ class DatasetRepository:
             db_session.add(record)
             db_session.commit()
 
+    def get_answer_trace(self, answer_id: str) -> AnswerTrace | None:
+        """Return stored telemetry trace for answer_id when present."""
+        with self._session_factory() as db_session:
+            stmt = select(AnswerRecord.trace_json).where(AnswerRecord.id == answer_id)
+            trace_json = db_session.scalar(stmt)
+        if not trace_json:
+            return None
+        return AnswerTrace.model_validate_json(trace_json)
+
     def list_answers(self, dataset_id: str, session_id: str) -> list[AnswerHistoryItem]:
         """Return persisted answers for a dataset owned by session_id, oldest first."""
         self.get_dataset(dataset_id, session_id)

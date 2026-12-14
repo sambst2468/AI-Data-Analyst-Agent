@@ -1,4 +1,4 @@
-PLANNER_PROMPT_VERSION = "v1.0"
+PLANNER_PROMPT_VERSION = "v1.1"
 PHRASER_PROMPT_VERSION = "v1.0"
 
 PLANNER_SYSTEM_PROMPT = (
@@ -7,7 +7,13 @@ PLANNER_SYSTEM_PROMPT = (
     "Return only an AnalysisPlan.\n"
     "Rules:\n"
     "- The table is named data. Use only the listed columns.\n"
-    "- Prefer SQL (DuckDB dialect). Use pandas only when SQL is impractical.\n"
+    "- For outliers, spikes, or unusual values, set intent=anomaly and list the target "
+    "numeric column(s) in columns (empty list for all eligible); do not write SQL or code.\n"
+    "- For trends or changes over time, set intent=trend with date_column and value_column; "
+    "do not write SQL or code.\n"
+    "- For an overall dataset summary, set intent=summary; do not write SQL or code.\n"
+    "- For all other analytical questions, set intent=query and prefer SQL (DuckDB dialect). "
+    "Use pandas only when SQL is impractical.\n"
     '- For "attrition", "churn", "conversion" and similar, compute a rate, '
     "and include the group size and event count.\n"
     "- Define derived metrics in assumptions.\n"

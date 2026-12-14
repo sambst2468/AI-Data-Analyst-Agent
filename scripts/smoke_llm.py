@@ -29,7 +29,20 @@ class _CountingLLMProvider(LLMProvider):
         self._inner = inner
         self.provider_name = inner.provider_name
         self.model_name = inner.model_name
-        self.request_count = 0
+        self.attempt_count = 0
+        self.retry_count = 0
+        self._prior_on_retry = getattr(inner, "on_retry", None)
+        if hasattr(inner, "on_retry"):
+            inner.on_retry = self._record_retry
+
+    def _record_retry(self) -> None:
+        self.retry_count += 1
+        if callable(self._prior_on_retry):
+            self._prior_on_retry()
+
+    @property
+    def request_count(self) -> int:
+        return self.attempt_count + self.retry_count
 
     def generate_structured[TModel: BaseModel](
         self,
@@ -39,7 +52,7 @@ class _CountingLLMProvider(LLMProvider):
         response_model: type[TModel],
         timeout_s: int,
     ) -> tuple[TModel, LLMUsage]:
-        self.request_count += 1
+        self.attempt_count += 1
         return self._inner.generate_structured(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
@@ -54,7 +67,7 @@ class _CountingLLMProvider(LLMProvider):
         user_prompt: str,
         timeout_s: int,
     ) -> tuple[str, LLMUsage]:
-        self.request_count += 1
+        self.attempt_count += 1
         return self._inner.generate_text(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
@@ -94,12 +107,19 @@ def _print_answer(
     question: str,
     answer: AnswerResponse,
     *,
+    q_attempts: int,
+    q_repairs: int,
+    q_retries: int,
     no_insights: bool = False,
 ) -> None:
     print(f"[{index}] {fixture_name}: {question}", flush=True)
     print(f"  Status: {answer.status}", flush=True)
     print(f"  Code: {answer.code}", flush=True)
     print(f"  Text: {answer.text}", flush=True)
+    print(
+        f"  LLM calls: attempts={q_attempts}, repairs={q_repairs}, retries={q_retries}",
+        flush=True,
+    )
 
     if "identifier" in answer.columns and "value" in answer.columns:
         id_idx = answer.columns.index("identifier")
@@ -130,11 +150,13 @@ def _print_answer(
 
 
 def run_smoke(*, only: int | None = None, no_insights: bool = False) -> int:
-    """Run selected real LLM smoke questions against fixtures with request count tracking."""
+    """Run selected real LLM smoke questions with attempts, repairs, and retries tracking."""
     settings = Settings()
     fixtures_dir = Path(__file__).resolve().parent.parent / "tests" / "fixtures"
     had_error = False
-    request_count = 0
+    attempt_count = 0
+    repair_count = 0
+    retry_count = 0
 
     try:
         if only is not None and not 1 <= only <= len(SMOKE_CASES):
@@ -168,6 +190,8 @@ def run_smoke(*, only: int | None = None, no_insights: bool = False) -> int:
             dataset_ids: dict[str, str] = {}
             try:
                 for idx, (fixture_name, question) in cases:
+                    prev_attempts = counting_llm.attempt_count
+                    prev_retries = counting_llm.retry_count
                     try:
                         if fixture_name not in dataset_ids:
                             fixture_bytes = (fixtures_dir / fixture_name).read_bytes()
@@ -189,11 +213,17 @@ def run_smoke(*, only: int | None = None, no_insights: bool = False) -> int:
                             llm=counting_llm,
                             include_insights=not no_insights,
                         )
+                        trace = repository.get_answer_trace(answer.answer_id)
+                        q_repairs = max(0, trace.attempts - 1) if trace is not None else 0
+                        repair_count += q_repairs
                         _print_answer(
                             idx,
                             fixture_name,
                             question,
                             answer,
+                            q_attempts=counting_llm.attempt_count - prev_attempts,
+                            q_repairs=q_repairs,
+                            q_retries=counting_llm.retry_count - prev_retries,
                             no_insights=no_insights,
                         )
                     except AppError as exc:
@@ -206,10 +236,16 @@ def run_smoke(*, only: int | None = None, no_insights: bool = False) -> int:
                             flush=True,
                         )
             finally:
-                request_count = counting_llm.request_count
+                attempt_count = counting_llm.attempt_count
+                retry_count = counting_llm.retry_count
                 engine.dispose()
     finally:
-        print(f"LLM requests used: {request_count}", flush=True)
+        total_requests = attempt_count + retry_count
+        print(
+            f"LLM requests used: {total_requests} "
+            f"(attempts: {attempt_count}, repairs: {repair_count}, retries: {retry_count})",
+            flush=True,
+        )
         print("done", flush=True)
 
     return 1 if had_error else 0
