@@ -1,0 +1,13 @@
+services:
+  api:
+    environment:
+      LLM_PROVIDER: fake
+      TEST_MODE: "true"
+      API_KEY: e2e-test-key
+      LLM_API_KEY: ""
+      LLM_MODEL: fake-model
+
+  ui:
+    environment:
+      API_KEY: e2e-test-key
+      BACKEND_URL: http://api:8000

@@ -8,6 +8,7 @@ from app.api.rate_limit import SlidingWindowRateLimiter
 from app.config import Settings
 from app.errors import UnauthorizedError, UpstreamLLMError
 from app.llm.base import LLMProvider
+from app.llm.fake import build_demo_fake_llm
 from app.llm.gemini import GeminiProvider
 from app.llm.openai_compat import OpenAICompatProvider
 from app.storage.db import create_sqlite_engine, init_db
@@ -84,6 +85,13 @@ def get_llm_provider(
         return injected
 
     provider_name = settings.llm_provider.strip().lower()
+    if provider_name == "fake":
+        if not settings.test_mode:
+            raise UpstreamLLMError(
+                "Fake LLM provider is disabled unless TEST_MODE=true is set explicitly.",
+                code="LLM_NOT_CONFIGURED",
+            )
+        return build_demo_fake_llm()
     if provider_name == "gemini":
         return GeminiProvider(api_key=settings.llm_api_key, model_name=settings.llm_model)
     if provider_name in {"openai_compat", "openai"}:

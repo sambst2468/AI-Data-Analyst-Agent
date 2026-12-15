@@ -82,6 +82,41 @@ def _pick_id_column(dataframe: pd.DataFrame) -> str | None:
     return None
 
 
+def _build_log_y_ticks(min_val: float, max_val: float) -> tuple[list[float], list[str]]:
+    if min_val <= 0.0 or max_val <= 0.0:
+        return [], []
+    low = min(min_val, max_val)
+    high = max(min_val, max_val)
+    min_exp = math.floor(math.log10(low)) - 1
+    max_exp = math.ceil(math.log10(high)) + 1
+
+    def _collect(multipliers: tuple[float, ...]) -> list[float]:
+        candidates: list[float] = []
+        for exp in range(min_exp, max_exp + 1):
+            base = 10.0**exp
+            for mult in multipliers:
+                tick = float(f"{mult * base:.10g}")
+                if low * 0.7 <= tick <= high * 1.35:
+                    candidates.append(tick)
+        if len(candidates) >= 2:
+            return candidates
+        fallback: list[float] = []
+        for exp in range(min_exp, max_exp + 1):
+            base = 10.0**exp
+            for mult in multipliers:
+                tick = float(f"{mult * base:.10g}")
+                if low * 0.4 <= tick <= high * 2.5:
+                    fallback.append(tick)
+        return fallback
+
+    ticks = _collect((1.0, 2.0, 5.0))
+    if len(ticks) > 9:
+        ticks = _collect((1.0, 5.0))
+    if len(ticks) > 9:
+        ticks = _collect((1.0,))
+    return ticks, [format_number(tick) for tick in ticks]
+
+
 def _build_univariate_chart(
     dataframe: pd.DataFrame,
     results: list[ColumnAnomalyResult],
@@ -202,6 +237,12 @@ def _build_univariate_chart(
     }
     if use_log:
         yaxis_config["type"] = "log"
+        tickvals, ticktext = _build_log_y_ticks(min(all_vals), max(all_vals))
+        if tickvals:
+            yaxis_config["tickmode"] = "array"
+            yaxis_config["tickvals"] = tickvals
+            yaxis_config["ticktext"] = ticktext
+        yaxis_config["minor"] = {"ticks": "", "showgrid": False}
 
     figure.update_layout(
         title=title_text,

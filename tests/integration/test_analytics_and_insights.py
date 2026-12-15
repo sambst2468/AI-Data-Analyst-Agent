@@ -566,8 +566,14 @@ def test_anomaly_dot_plot_and_time_anomaly_chart_json(tmp_path: Path) -> None:
 
         legend_names = [trace.get("name", "") for trace in chart["data"]]
         assert "Normal range 39,375 to 80,375" in legend_names
-        assert chart["layout"]["yaxis"]["type"] == "log"
-        assert chart["layout"]["yaxis"]["separatethousands"] is True
+        yaxis = chart["layout"]["yaxis"]
+        assert yaxis["type"] == "log"
+        assert yaxis["separatethousands"] is True
+        assert yaxis["tickmode"] == "array"
+        assert yaxis["tickvals"] == [50000.0, 100000.0, 200000.0, 500000.0]
+        assert yaxis["ticktext"] == ["50,000", "100,000", "200,000", "500,000"]
+        assert yaxis["minor"]["showgrid"] is False
+        assert yaxis["minor"]["ticks"] == ""
 
         flagged_trace = next(t for t in chart["data"] if t.get("name") == "Unusual values")
         assert list(flagged_trace["x"]) == [7, 99, 150]

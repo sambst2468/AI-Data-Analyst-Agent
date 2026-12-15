@@ -1,6 +1,13 @@
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+from starlette.requests import Request
+
+from app.api.dependencies import get_llm_provider
 from app.config import Settings, get_settings
+from app.errors import UpstreamLLMError
+from app.llm.fake import FakeLLM
 
 
 def test_settings_defaults() -> None:
@@ -17,6 +24,66 @@ def test_settings_defaults() -> None:
     assert settings.enable_pandas_engine is False
     assert settings.send_sample_values is True
     assert settings.retention_hours == 24
+    assert settings.test_mode is False
+
+
+def test_fake_provider_refused_without_explicit_test_mode() -> None:
+    fake_app = SimpleNamespace(state=SimpleNamespace())
+    fake_denied = Settings(_env_file=None, llm_provider="fake", test_mode=False)
+    req_denied = Request({"type": "http", "headers": [], "app": fake_app})
+    with pytest.raises(UpstreamLLMError, match="TEST_MODE=true"):
+        get_llm_provider(req_denied, fake_denied)
+
+    fake_allowed = Settings(_env_file=None, llm_provider="fake", test_mode=True)
+    req_allowed = Request({"type": "http", "headers": [], "app": fake_app})
+    provider = get_llm_provider(req_allowed, fake_allowed)
+    assert isinstance(provider, FakeLLM)
+
+
+def test_fake_provider_with_test_mode_runs_hr_question_and_pdf(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    fixtures_dir = Path(__file__).resolve().parent.parent / "fixtures"
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        api_key="demo-key",
+        llm_provider="fake",
+        test_mode=True,
+    )
+    app = create_app(settings)
+    headers = {"X-API-Key": "demo-key", "X-Session-ID": "sess-demo-e2e"}
+    with TestClient(app) as client:
+        up = client.post(
+            "/api/v1/datasets",
+            headers=headers,
+            files={"file": ("hr.csv", (fixtures_dir / "hr.csv").read_bytes(), "text/csv")},
+        )
+        assert up.status_code == 200
+        ds_id = up.json()["dataset_id"]
+
+        ask = client.post(
+            f"/api/v1/datasets/{ds_id}/ask",
+            headers=headers,
+            json={"question": "Which department has the highest attrition rate?"},
+        )
+        assert ask.status_code == 200
+        body = ask.json()
+        assert body["status"] == "ok"
+        assert "30.0%" in body["text"]
+        assert "Sales" in body["text"]
+
+        rep = client.post(
+            "/api/v1/reports",
+            headers=headers,
+            json={"dataset_id": ds_id, "answer_ids": [body["answer_id"]], "title": "E01"},
+        )
+        assert rep.status_code == 200
+        pdf = client.get(rep.json()["download_url"], headers=headers)
+        assert pdf.status_code == 200
+        assert pdf.content.startswith(b"%PDF-")
 
 
 def test_settings_repr_hides_secrets() -> None:

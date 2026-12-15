@@ -30,6 +30,7 @@ class Settings(BaseSettings):
     enable_pandas_engine: bool = False
     send_sample_values: bool = True
     retention_hours: int = Field(default=24, ge=1)
+    test_mode: bool = False
 
 
 @lru_cache(maxsize=1)
