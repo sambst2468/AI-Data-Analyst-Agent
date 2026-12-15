@@ -17,6 +17,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.pdfmetrics import registerFontFamily
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
+    CondPageBreak,
     Image,
     KeepTogether,
     Paragraph,
@@ -36,6 +37,9 @@ _FONT_BOLD = "DejaVuSans-Bold"
 _MAX_PDF_TABLE_ROWS = 20
 _MAX_PDF_TABLE_COLS = 8
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SECTION_MIN_HEIGHT_PT = 120.0
+_ANALYSIS_START_MIN_HEIGHT_PT = 140.0
+_SQL_BLOCK_MIN_HEIGHT_PT = 160.0
 
 ChartRenderer = Callable[[dict[str, Any]], bytes]
 
@@ -290,6 +294,7 @@ def build_pdf_report(
         Paragraph(escape_pdf_text(title), styles["title"]),
         Paragraph(f"Generated: {escape_pdf_text(timestamp)}", styles["muted"]),
         Spacer(1, 8),
+        CondPageBreak(_SECTION_MIN_HEIGHT_PT),
         Paragraph("Dataset Summary", styles["section"]),
     ]
 
@@ -306,6 +311,7 @@ def build_pdf_report(
         col_summary = f"{col_summary}, ..."
     story.append(Paragraph(f"Columns: {escape_pdf_text(col_summary)}", styles["muted"]))
 
+    story.append(CondPageBreak(_SECTION_MIN_HEIGHT_PT))
     story.append(Paragraph("Data Quality Notes", styles["section"]))
     quality_notes = [
         (
@@ -323,16 +329,19 @@ def build_pdf_report(
             Paragraph("No data quality warnings recorded during cleaning.", styles["body"])
         )
 
+    story.append(CondPageBreak(_ANALYSIS_START_MIN_HEIGHT_PT))
     story.append(Paragraph("Analysis Results", styles["section"]))
+    if not answers:
+        story.append(Paragraph("No analysis results included.", styles["body"]))
+
     for idx, item in enumerate(answers, start=1):
         resp = item.response
+        if idx > 1:
+            story.append(CondPageBreak(_SECTION_MIN_HEIGHT_PT))
+        answer_text = resp.text.strip() or "(No summary text)"
+        story.append(Paragraph(f"Q{idx}: {escape_pdf_text(item.question)}", styles["section"]))
         story.append(
-            KeepTogether(
-                [
-                    Paragraph(f"Q{idx}: {escape_pdf_text(item.question)}", styles["section"]),
-                    Paragraph(escape_pdf_text(resp.text, preserve_newlines=True), styles["body"]),
-                ]
-            )
+            Paragraph(escape_pdf_text(answer_text, preserve_newlines=True), styles["body"])
         )
 
         if resp.chart is not None:
@@ -358,6 +367,7 @@ def build_pdf_report(
                 _extract_iqr_bounds_note(resp.assumptions, resp.text) if is_anom_table else None
             )
             story.append(Spacer(1, 4))
+            story.append(CondPageBreak(_SECTION_MIN_HEIGHT_PT))
             story.extend(
                 _build_result_table(
                     resp.columns,
@@ -370,6 +380,7 @@ def build_pdf_report(
 
         if resp.code:
             story.append(Spacer(1, 4))
+            story.append(CondPageBreak(_SQL_BLOCK_MIN_HEIGHT_PT))
             engine_label = escape_pdf_text((resp.engine or "query").upper())
             code_block = [
                 Paragraph(f"Query ({engine_label}):", styles["label"]),
@@ -382,6 +393,7 @@ def build_pdf_report(
 
         if resp.assumptions:
             story.append(Spacer(1, 4))
+            story.append(CondPageBreak(_SECTION_MIN_HEIGHT_PT))
             assumption_block = [Paragraph("Assumptions:", styles["label"])]
             for assumption in resp.assumptions:
                 assumption_block.append(
@@ -391,6 +403,7 @@ def build_pdf_report(
 
         if resp.insights:
             story.append(Spacer(1, 4))
+            story.append(CondPageBreak(_SECTION_MIN_HEIGHT_PT))
             insight_block = [Paragraph("Insights:", styles["label"])]
             for insight in resp.insights:
                 itype = escape_pdf_text(str(insight.get("type", "observation")))
@@ -400,6 +413,7 @@ def build_pdf_report(
 
         story.append(Spacer(1, 8))
 
+    story.append(CondPageBreak(_SECTION_MIN_HEIGHT_PT))
     story.append(
         KeepTogether(
             [

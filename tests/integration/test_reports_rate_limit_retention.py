@@ -1,4 +1,5 @@
 import io
+import re
 import shutil
 import sqlite3
 import time
@@ -14,7 +15,10 @@ from app.api.rate_limit import SlidingWindowRateLimiter
 from app.config import Settings
 from app.llm.fake import FakeLLM
 from app.main import create_app
+from app.reports.generator import build_pdf_report
 from app.schemas.analytics import InsightDraft, InsightList
+from app.schemas.answer import AnswerHistoryItem, AnswerResponse
+from app.schemas.dataset import CleaningMetadata, CleaningStep, ColumnProfile, DatasetProfile
 from app.schemas.plan import AnalysisPlan, ChartSpec
 from app.storage.db import create_sqlite_engine
 from app.storage.files import (
@@ -711,6 +715,7 @@ def test_make_sample_report_generates_pdf(tmp_path: Path) -> None:
     for page_idx, page in enumerate(reader.pages, start=1):
         page_text = page.extract_text() or ""
         assert f"Page {page_idx}" in page_text
+        _assert_page_has_no_trailing_heading_or_label(page_text, page_idx)
 
 
 def test_pdf_formats_rates_thousands_anomaly_table_and_margins(tmp_path: Path) -> None:
@@ -784,3 +789,222 @@ def test_pdf_formats_rates_thousands_anomaly_table_and_margins(tmp_path: Path) -
         assert "Unusual value (" not in normalized_text
         for idx, page in enumerate(pdf_reader.pages, start=1):
             assert f"Page {idx}" in (page.extract_text() or "")
+
+
+_FORBIDDEN_TRAILING_EXACT = {
+    "Dataset Summary",
+    "Data Quality Notes",
+    "Analysis Results",
+    "Limitations",
+    "Assumptions:",
+    "Insights:",
+    "Query (SQL):",
+    "Query (PANDAS):",
+    "Query (QUERY):",
+}
+_FORBIDDEN_TRAILING_PREFIXES = (
+    "Query (",
+    "Normal IQR bounds",
+    "Normal IQR range",
+)
+
+
+def _page_non_footer_lines(page_text: str) -> list[str]:
+    lines: list[str] = []
+    for raw_line in page_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or re.fullmatch(r"Page \d+", stripped):
+            continue
+        lines.append(stripped)
+    return lines
+
+
+def _assert_page_has_no_trailing_heading_or_label(page_text: str, page_number: int) -> None:
+    lines = _page_non_footer_lines(page_text)
+    assert lines, f"Page {page_number} has no body lines"
+    last_line = lines[-1]
+    assert last_line not in _FORBIDDEN_TRAILING_EXACT, (
+        f"Page {page_number} ends with stranded label/heading: {last_line!r}"
+    )
+    assert not any(last_line.startswith(prefix) for prefix in _FORBIDDEN_TRAILING_PREFIXES), (
+        f"Page {page_number} ends with stranded label prefix: {last_line!r}"
+    )
+    assert not re.fullmatch(r"Q\d+:.*", last_line), (
+        f"Page {page_number} ends with stranded question heading: {last_line!r}"
+    )
+
+
+def _sample_profile_and_cleaning() -> tuple[DatasetProfile, CleaningMetadata]:
+    profile = DatasetProfile(
+        rows=500,
+        cols=3,
+        duplicate_rows=0,
+        columns=[
+            ColumnProfile(
+                name="department",
+                original_name="department",
+                inferred_type="text",
+                null_count=0,
+                unique_count=4,
+            ),
+            ColumnProfile(
+                name="salary",
+                original_name="salary",
+                inferred_type="integer",
+                null_count=0,
+                unique_count=450,
+            ),
+            ColumnProfile(
+                name="attrition_rate",
+                original_name="attrition_rate",
+                inferred_type="float",
+                null_count=0,
+                unique_count=4,
+            ),
+        ],
+    )
+    cleaning = CleaningMetadata(
+        steps=[
+            CleaningStep(
+                action="normalized_header",
+                column="department",
+                details="Normalized header whitespace and casing.",
+            ),
+            CleaningStep(
+                action="parsed_currency",
+                column="salary",
+                details="Parsed integer salary values.",
+            ),
+        ],
+        warnings=["Sample note covering long dataset cleaning description."],
+    )
+    return profile, cleaning
+
+
+def test_pdf_layout_no_orphaned_headings_or_labels_on_multipage_report(tmp_path: Path) -> None:
+    profile, cleaning = _sample_profile_and_cleaning()
+    long_code = "\n".join(
+        [
+            "SELECT",
+            "    department,",
+            "    COUNT(*) AS headcount,",
+            "    AVG(salary) AS average_salary,",
+            "    ROUND(AVG(attrition_rate), 4) AS attrition_rate",
+            "FROM data",
+            "WHERE salary > 0",
+        ]
+        + [f"    AND salary != {100000 + offset}" for offset in range(25)]
+        + ["GROUP BY department", "ORDER BY attrition_rate DESC"]
+    )
+    long_rows = [
+        [f"Dept_{idx:02d}", 50000 + idx * 1000, 0.05 + (idx % 4) * 0.05] for idx in range(20)
+    ]
+    answers: list[AnswerHistoryItem] = []
+    for q_idx in range(1, 5):
+        answers.append(
+            AnswerHistoryItem(
+                answer_id=f"ans-{q_idx}",
+                conversation_id="conv-layout",
+                question=f"Long multi-page analysis question number {q_idx}?",
+                created_at="2026-12-15T10:00:00+00:00",
+                response=AnswerResponse(
+                    answer_id=f"ans-{q_idx}",
+                    conversation_id="conv-layout",
+                    status="ok",
+                    text="\n".join(
+                        f"Finding line {line_no} for question {q_idx}: Sales has 30.0% attrition."
+                        for line_no in range(1, 14)
+                    ),
+                    engine="sql",
+                    code=long_code,
+                    columns=["department", "salary", "attrition_rate"],
+                    rows=long_rows,
+                    assumptions=[
+                        f"Assumption {a_idx}: validated against cleaned rows."
+                        for a_idx in range(1, 5)
+                    ],
+                    insights=[
+                        {"type": "observation", "text": f"Insight {i_idx} for question {q_idx}."}
+                        for i_idx in range(1, 5)
+                    ],
+                ),
+            )
+        )
+
+    out_pdf = build_pdf_report(
+        output_path=tmp_path / "multipage_layout.pdf",
+        title="Multi-Page Layout Verification Report",
+        dataset_name="hr.csv",
+        sheet_name=None,
+        profile=profile,
+        cleaning_metadata=cleaning,
+        answers=answers,
+    )
+    reader = PdfReader(io.BytesIO(out_pdf.read_bytes()))
+    assert len(reader.pages) >= 4
+    for page_idx, page in enumerate(reader.pages, start=1):
+        _assert_page_has_no_trailing_heading_or_label(page.extract_text() or "", page_idx)
+
+
+def test_pdf_cond_page_break_moves_label_with_content_at_page_boundary(tmp_path: Path) -> None:
+    profile, cleaning = _sample_profile_and_cleaning()
+    sql_query = "\n".join(
+        [
+            "SELECT department, COUNT(*) AS headcount,",
+            "       ROUND(AVG(attrition_rate), 4) AS attrition_rate",
+            "FROM data",
+            "GROUP BY department",
+            "ORDER BY attrition_rate DESC",
+        ]
+    )
+    saw_query_on_page_1 = False
+    saw_query_pushed_to_page_2 = False
+
+    for line_count in range(18, 42):
+        preceding_lines = "\n".join(
+            f"Detailed observation line {i}: metrics match verified baseline."
+            for i in range(1, line_count + 1)
+        )
+        answer = AnswerHistoryItem(
+            answer_id=f"boundary-{line_count}",
+            conversation_id="conv-boundary",
+            question="Does the SQL label stay attached across a page boundary?",
+            created_at="2026-12-15T10:00:00+00:00",
+            response=AnswerResponse(
+                answer_id=f"boundary-{line_count}",
+                conversation_id="conv-boundary",
+                status="ok",
+                text=preceding_lines,
+                engine="sql",
+                code=sql_query,
+                assumptions=[
+                    "Attrition rate = leavers / headcount",
+                    "Results filtered strictly by read-only SQL query.",
+                ],
+                insights=[{"type": "observation", "text": "Sales leads at 30.0%."}],
+            ),
+        )
+        out_pdf = build_pdf_report(
+            output_path=tmp_path / f"boundary_{line_count}.pdf",
+            title="Boundary CondPageBreak Report",
+            dataset_name="hr.csv",
+            sheet_name=None,
+            profile=profile,
+            cleaning_metadata=cleaning,
+            answers=[answer],
+        )
+        reader = PdfReader(io.BytesIO(out_pdf.read_bytes()))
+        for page_idx, page in enumerate(reader.pages, start=1):
+            _assert_page_has_no_trailing_heading_or_label(page.extract_text() or "", page_idx)
+
+        page1_lines = _page_non_footer_lines(reader.pages[0].extract_text() or "")
+        if "Query (SQL):" in page1_lines:
+            saw_query_on_page_1 = True
+        elif len(reader.pages) >= 2:
+            page2_lines = _page_non_footer_lines(reader.pages[1].extract_text() or "")
+            if "Query (SQL):" in page2_lines:
+                assert any("SELECT department" in line for line in page2_lines)
+                saw_query_pushed_to_page_2 = True
+
+    assert saw_query_on_page_1
+    assert saw_query_pushed_to_page_2
