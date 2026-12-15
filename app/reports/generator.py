@@ -355,6 +355,20 @@ def build_pdf_report(
                 chart_height = chart_width * 0.5625
                 story.append(Image(io.BytesIO(png_bytes), width=chart_width, height=chart_height))
                 story.append(Spacer(1, 4))
+            except subprocess.CalledProcessError as exc:
+                stderr_tail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()[-500:]
+                logger.warning(
+                    "Chart image rendering failed (%s): %s",
+                    exc.returncode,
+                    stderr_tail or exc,
+                )
+                story.append(
+                    Paragraph(
+                        "Chart unavailable: chart image could not be rendered because Chrome or "
+                        "Kaleido is unavailable in this environment.",
+                        styles["muted"],
+                    )
+                )
             except Exception as exc:
                 logger.warning("Chart image rendering failed; using fallback notice: %s", exc)
                 story.append(

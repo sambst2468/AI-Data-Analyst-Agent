@@ -43,14 +43,20 @@ def verify_e2e_pdf(pdf_bytes: bytes, *, question: str) -> tuple[int, int]:
     if question not in extracted or "30.0%" not in extracted or "Sales" not in extracted:
         raise RuntimeError("PDF text verification failed: expected question, Sales, and 30.0%.")
     if "Chart unavailable" in extracted:
-        raise RuntimeError(
-            "PDF fell back to 'Chart unavailable'; Chromium/Kaleido chart rendering failed."
+        fallback_line = next(
+            (line.strip() for line in extracted.splitlines() if "Chart unavailable" in line),
+            "Chart unavailable",
         )
+        message = (
+            f"PDF contains fallback text instead of an embedded chart image: {fallback_line!r}"
+        )
+        print(f"E01 ERROR: {message}", file=sys.stderr)
+        raise RuntimeError(message)
     images = [img for page in reader.pages for img in page.images]
     if not images or not any(len(img.data) > 1000 for img in images):
-        raise RuntimeError(
-            f"Expected at least 1 embedded chart image (>1KB) in PDF, found {len(images)}."
-        )
+        message = f"Expected at least 1 embedded chart image (>1KB) in PDF, found {len(images)}."
+        print(f"E01 ERROR: {message}", file=sys.stderr)
+        raise RuntimeError(message)
     return len(reader.pages), len(images)
 
 

@@ -169,6 +169,7 @@ pathspec==1.1.1
     # via mypy
 pillow==13.0.0
     # via
+    #   pypdf
     #   reportlab
     #   streamlit
 pip==26.3.1

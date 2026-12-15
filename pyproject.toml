@@ -40,7 +40,7 @@ dev = [
     "pandas-stubs>=2.2.0",
     "types-openpyxl>=3.1.5",
     "pip-audit>=2.8.0",
-    "pypdf>=5.0.0",
+    "pypdf[image]>=5.0.0",
 ]
 
 [tool.setuptools.packages.find]
