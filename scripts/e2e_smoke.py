@@ -18,7 +18,7 @@ def wait_for_http_ok(
     url: str,
     *,
     timeout_s: float = 60.0,
-) -> None:
+) -> httpx.Response:
     """Poll an HTTP health endpoint until it responds with HTTP 200 or timeout expires."""
     deadline = time.monotonic() + timeout_s
     last_error = "no response"
@@ -26,12 +26,32 @@ def wait_for_http_ok(
         try:
             resp = client.get(url, timeout=5.0)
             if resp.status_code == 200:
-                return
+                return resp
             last_error = f"HTTP {resp.status_code}"
         except httpx.HTTPError as exc:
             last_error = str(exc)
         time.sleep(1.0)
     raise RuntimeError(f"Timed out waiting for {url}: {last_error}")
+
+
+def verify_e2e_pdf(pdf_bytes: bytes, *, question: str) -> tuple[int, int]:
+    """Validate PDF signature, expected answer text, and at least one real chart image."""
+    if not pdf_bytes.startswith(b"%PDF-"):
+        raise RuntimeError("Downloaded file is not a valid PDF document.")
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
+    if question not in extracted or "30.0%" not in extracted or "Sales" not in extracted:
+        raise RuntimeError("PDF text verification failed: expected question, Sales, and 30.0%.")
+    if "Chart unavailable" in extracted:
+        raise RuntimeError(
+            "PDF fell back to 'Chart unavailable'; Chromium/Kaleido chart rendering failed."
+        )
+    images = [img for page in reader.pages for img in page.images]
+    if not images or not any(len(img.data) > 1000 for img in images):
+        raise RuntimeError(
+            f"Expected at least 1 embedded chart image (>1KB) in PDF, found {len(images)}."
+        )
+    return len(reader.pages), len(images)
 
 
 def run_e2e_smoke(
@@ -41,7 +61,7 @@ def run_e2e_smoke(
     ui_url: str | None = None,
     timeout_s: float = 60.0,
 ) -> None:
-    """Execute end-to-end E01 verification against a running API stack."""
+    """Execute end-to-end E01 verification against a running API and UI stack."""
     api_base = base_url.rstrip("/")
     session_id = f"e2e-{uuid4().hex[:12]}"
     headers: dict[str, str] = {"X-Session-ID": session_id}
@@ -52,10 +72,21 @@ def run_e2e_smoke(
     if not hr_path.exists():
         raise FileNotFoundError(f"Fixture not found: {hr_path}")
 
-    with httpx.Client(timeout=30.0) as client:
-        wait_for_http_ok(client, f"{api_base}/api/v1/health", timeout_s=timeout_s)
+    with httpx.Client(timeout=60.0) as client:
+        api_health = wait_for_http_ok(client, f"{api_base}/api/v1/health", timeout_s=timeout_s)
+        if api_health.json().get("status") != "ok":
+            raise RuntimeError(f"Unexpected API health payload: {api_health.text}")
+        print("[1/5] API health ok")
+
         if ui_url:
-            wait_for_http_ok(client, f"{ui_url.rstrip('/')}/_stcore/health", timeout_s=timeout_s)
+            ui_base = ui_url.rstrip("/")
+            ui_health = wait_for_http_ok(client, f"{ui_base}/_stcore/health", timeout_s=timeout_s)
+            if "ok" not in ui_health.text.lower():
+                raise RuntimeError(f"Unexpected UI health response: {ui_health.text!r}")
+            ui_page = client.get(f"{ui_base}/", timeout=10.0)
+            if ui_page.status_code != 200:
+                raise RuntimeError(f"UI index returned HTTP {ui_page.status_code}")
+            print("[1/5] UI health and index ok")
 
         upload_resp = client.post(
             f"{api_base}/api/v1/datasets",
@@ -68,6 +99,7 @@ def run_e2e_smoke(
         if upload_body.get("state") != "ready" or upload_body.get("rows") != 200:
             raise RuntimeError(f"Unexpected upload payload: {upload_body}")
         dataset_id = str(upload_body["dataset_id"])
+        print(f"[2/5] Uploaded hr.csv -> dataset_id={dataset_id}")
 
         try:
             question = "Which department has the highest attrition rate?"
@@ -84,8 +116,11 @@ def run_e2e_smoke(
             answer_text = str(ask_body.get("text", ""))
             if "30.0%" not in answer_text or "Sales" not in answer_text:
                 raise RuntimeError(f"Unexpected answer text: {answer_text!r}")
-
+            if ask_body.get("chart") is None:
+                raise RuntimeError("Expected a Plotly chart in /ask response for E01.")
             answer_id = str(ask_body["answer_id"])
+            print(f"[3/5] Asked question -> answer_id={answer_id}")
+
             report_resp = client.post(
                 f"{api_base}/api/v1/reports",
                 headers=headers,
@@ -105,27 +140,20 @@ def run_e2e_smoke(
                 raise RuntimeError(
                     f"Report download failed ({pdf_resp.status_code}): {pdf_resp.text}"
                 )
-            if not pdf_resp.content.startswith(b"%PDF-"):
-                raise RuntimeError("Downloaded file is not a valid PDF document.")
-
-            reader = PdfReader(io.BytesIO(pdf_resp.content))
-            extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
-            if question not in extracted or "30.0%" not in extracted or "Sales" not in extracted:
-                raise RuntimeError(
-                    "PDF text verification failed: expected question, Sales, and 30.0%."
-                )
-
-            image_count = sum(len(page.images) for page in reader.pages)
-            print(
-                f"E01 PASSED: dataset={dataset_id} answer={answer_id} "
-                f"pages={len(reader.pages)} images={image_count}"
-            )
+            page_count, image_count = verify_e2e_pdf(pdf_resp.content, question=question)
+            print(f"[4/5] Verified PDF ({page_count} pages, {image_count} embedded image(s))")
         finally:
             del_resp = client.delete(f"{api_base}/api/v1/datasets/{dataset_id}", headers=headers)
             if del_resp.status_code != 200:
                 raise RuntimeError(
                     f"Dataset cleanup DELETE failed ({del_resp.status_code}): {del_resp.text}"
                 )
+            print("[5/5] Deleted dataset cleanly")
+
+        print(
+            f"E01 PASSED: dataset={dataset_id} answer={answer_id} "
+            f"pages={page_count} images={image_count}"
+        )
 
 
 def main(argv: Sequence[str] | None = None) -> int:

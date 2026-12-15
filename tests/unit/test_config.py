@@ -86,6 +86,62 @@ def test_fake_provider_with_test_mode_runs_hr_question_and_pdf(tmp_path: Path) -
         assert pdf.content.startswith(b"%PDF-")
 
 
+def test_e2e_smoke_rejects_fallback_pdf_without_chart(tmp_path: Path) -> None:
+    from app.reports.generator import build_pdf_report
+    from app.schemas.answer import AnswerHistoryItem, AnswerResponse
+    from app.schemas.dataset import CleaningMetadata, ColumnProfile, DatasetProfile
+    from app.schemas.plan import ChartSpec
+    from scripts.e2e_smoke import verify_e2e_pdf
+
+    profile = DatasetProfile(
+        rows=200,
+        cols=1,
+        duplicate_rows=0,
+        columns=[
+            ColumnProfile(
+                name="department",
+                original_name="department",
+                inferred_type="text",
+                null_count=0,
+                unique_count=4,
+            )
+        ],
+    )
+    chart_spec = ChartSpec(type="bar", x="department", y="rate", title="Rate").model_dump()
+    answer = AnswerHistoryItem(
+        answer_id="a1",
+        conversation_id="c1",
+        question="Which department has the highest attrition rate?",
+        created_at="2026-12-15T10:00:00+00:00",
+        response=AnswerResponse(
+            answer_id="a1",
+            conversation_id="c1",
+            status="ok",
+            text="Sales has the highest attrition rate at 30.0% (12 of 40).",
+            chart=chart_spec,
+        ),
+    )
+
+    def _failing_renderer(_chart: dict[str, object]) -> bytes:
+        raise RuntimeError("chrome missing")
+
+    fallback_pdf = build_pdf_report(
+        output_path=tmp_path / "fallback.pdf",
+        title="Fallback",
+        dataset_name="hr.csv",
+        sheet_name=None,
+        profile=profile,
+        cleaning_metadata=CleaningMetadata(),
+        answers=[answer],
+        chart_renderer=_failing_renderer,
+    )
+    with pytest.raises(RuntimeError, match="Chart unavailable"):
+        verify_e2e_pdf(
+            fallback_pdf.read_bytes(),
+            question="Which department has the highest attrition rate?",
+        )
+
+
 def test_settings_repr_hides_secrets() -> None:
     settings = Settings(
         _env_file=None,

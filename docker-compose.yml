@@ -23,10 +23,10 @@ services:
           "-c",
           "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)",
         ]
-      interval: 10s
+      interval: 5s
       timeout: 5s
-      retries: 6
-      start_period: 15s
+      retries: 12
+      start_period: 10s
 
   ui:
     build:
@@ -61,9 +61,9 @@ services:
           "-c",
           "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/_stcore/health', timeout=3)",
         ]
-      interval: 10s
+      interval: 5s
       timeout: 5s
-      retries: 6
+      retries: 12
       start_period: 15s
 
 volumes:

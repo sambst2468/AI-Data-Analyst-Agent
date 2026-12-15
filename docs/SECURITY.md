@@ -39,6 +39,12 @@ Uploaded CSV/XLSX datasets, filenames, and LLM-generated SQL or Pandas code are 
      - **Windows**: Python's `resource` module is unavailable on Windows; instead, the parent attaches the spawned worker to a Win32 Job Object (`CreateJobObjectW` + `SetInformationJobObject` with `JOB_OBJECT_LIMIT_PROCESS_MEMORY` and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before signaling execution. Win32 Job Object `ProcessMemoryLimit` caps committed virtual memory (not cgroup RSS) and logs a warning once if Job Object assignment is unavailable in a restricted nested environment.
    - Docker on Linux is the recommended deployment model (`non-root` UID `10001` `appuser`, `no-new-privileges:true`, container resource limits).
 
+## Containerized Chromium Rendering (Kaleido)
+
+- PDF chart export spawns a subprocess (`render_plotly_chart_png`) invoking Kaleido/Choreographer against system Chromium (`BROWSER_PATH=/usr/bin/chromium`) inside the container.
+- The container runs as unprivileged `appuser` (`UID 10001`). By default (`enable_sandbox=False`), Choreographer launches Chromium headless with `--no-sandbox`, `--disable-dev-shm-usage`, `--disable-gpu`, and a temporary `--user-data-dir`, because unprivileged containers do not grant `CAP_SYS_ADMIN` or Chromium SUID setuid sandboxing.
+- Only JSON chart specs constructed by application code (`app/charts/builder.py`, `app/analytics/anomalies.py`, `app/analytics/trends.py`) are passed to Chromium, never user-authored HTML or arbitrary URLs.
+
 ## Privacy Notice & PII Handling
 
 - **Third-Party LLM Notice**: When `/ask` runs with a cloud provider (`LLM_PROVIDER=gemini` or `openai_compat`), schema metadata, column statistics, recent conversation turns, redacted sample values (`SEND_SAMPLE_VALUES=true`), and capped aggregated query results (max 20 rows in repair/phrasing prompts) are sent to the configured third-party LLM endpoint. **Free API tiers may have different data retention or model-training terms; upload only synthetic or non-sensitive data when using free tiers.**

@@ -3,24 +3,25 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app \
     BROWSER_PATH=/usr/bin/chromium
 
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium \
+    fonts-dejavu-core \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY pyproject.toml requirements.lock ./
+COPY requirements.runtime.lock ./
 RUN pip install --upgrade pip \
-    && pip install -r requirements.lock
+    && pip install -r requirements.runtime.lock
 
 COPY app ./app
 COPY ui ./ui
 
-RUN pip install --no-deps --no-build-isolation . \
-    && groupadd --system --gid 10001 appuser \
+RUN groupadd --system --gid 10001 appuser \
     && useradd --system --uid 10001 --gid appuser --create-home appuser \
     && mkdir -p /app/data \
     && chown -R appuser:appuser /app

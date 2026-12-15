@@ -1,5 +1,6 @@
 import io
 import json
+import logging
 import re
 import subprocess
 import sys
@@ -40,6 +41,8 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _SECTION_MIN_HEIGHT_PT = 120.0
 _ANALYSIS_START_MIN_HEIGHT_PT = 140.0
 _SQL_BLOCK_MIN_HEIGHT_PT = 160.0
+
+logger = logging.getLogger("app.reports")
 
 ChartRenderer = Callable[[dict[str, Any]], bytes]
 
@@ -352,7 +355,8 @@ def build_pdf_report(
                 chart_height = chart_width * 0.5625
                 story.append(Image(io.BytesIO(png_bytes), width=chart_width, height=chart_height))
                 story.append(Spacer(1, 4))
-            except Exception:
+            except Exception as exc:
+                logger.warning("Chart image rendering failed; using fallback notice: %s", exc)
                 story.append(
                     Paragraph(
                         "Chart unavailable: chart image could not be rendered because Chrome or "
