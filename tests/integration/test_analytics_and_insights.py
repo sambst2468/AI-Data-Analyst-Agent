@@ -483,13 +483,16 @@ def test_ask_anomaly_intent_names_column_bounds_and_flagged_identifiers(tmp_path
         assert resp.status_code == 200
         body = resp.json()
         assert body["status"] == "ok"
-        assert "salary" in body["text"]
-        assert "normal IQR range" in body["text"]
-        assert "employee_id" in body["text"]
-        for expected_id in ("E007", "E099", "E150"):
-            assert expected_id in body["text"]
+        assert (
+            body["text"]
+            == "3 unusual values in salary, outside the usual range of 39,375 to 80,375: "
+            "E007, E099 and E150 (each 500,000)."
+        )
+        assert body["columns"] == ["identifier", "row_number", "value"]
         id_idx = body["columns"].index("identifier")
+        val_idx = body["columns"].index("value")
         assert [row[id_idx] for row in body["rows"]] == ["E007", "E099", "E150"]
+        assert [row[val_idx] for row in body["rows"]] == [500000.0, 500000.0, 500000.0]
 
         from app.agent.orchestrator import _build_anomaly_answer_text, _pick_identifier_column
         from app.schemas.analytics import AnomaliesResponse, ColumnAnomalyResult, FlaggedAnomaly
@@ -514,10 +517,10 @@ def test_ask_anomaly_intent_names_column_bounds_and_flagged_identifiers(tmp_path
         )
         assert (
             _build_anomaly_answer_text(empty_iqr, None)
-        ) == "No unusual values detected in score (normal IQR range 10 to 50)."
+        ) == "No unusual values in score (usual range 10 to 50)."
         assert (
             _build_anomaly_answer_text(AnomaliesResponse(method="iqr", results=[]), None)
-        ) == "No unusual values detected in eligible numeric columns."
+        ) == "No unusual values in eligible numeric columns."
         no_id_anom = AnomaliesResponse(
             method="iqr",
             results=[
@@ -537,5 +540,53 @@ def test_ask_anomaly_intent_names_column_bounds_and_flagged_identifiers(tmp_path
             ],
         )
         no_id_text = _build_anomaly_answer_text(no_id_anom, None)
-        assert "normal IQR range 10.5 to 50.5" in no_id_text
-        assert "row 4=99.5" in no_id_text
+        assert no_id_text == (
+            "1 unusual value in score, outside the usual range of 10.5 to 50.5: row 4 (99.5)."
+        )
+
+
+def test_anomaly_dot_plot_and_time_anomaly_chart_json(tmp_path: Path) -> None:
+    with _make_client(tmp_path) as client:
+        hr_id = _upload_csv(client, "hr.csv")
+        anom_resp = client.post(
+            f"/api/v1/datasets/{hr_id}/anomalies",
+            headers=_headers(),
+            json={"columns": ["salary"], "method": "iqr"},
+        )
+        assert anom_resp.status_code == 200
+        chart = anom_resp.json()["chart"]
+        assert chart is not None
+        assert all(trace["type"] == "scatter" for trace in chart["data"])
+
+        shapes = chart["layout"].get("shapes", [])
+        assert len(shapes) == 1
+        assert shapes[0]["type"] == "rect"
+        assert shapes[0]["y0"] == pytest.approx(39375.0)
+        assert shapes[0]["y1"] == pytest.approx(80375.0)
+
+        legend_names = [trace.get("name", "") for trace in chart["data"]]
+        assert "Normal range 39,375 to 80,375" in legend_names
+        assert chart["layout"]["yaxis"]["type"] == "log"
+        assert chart["layout"]["yaxis"]["separatethousands"] is True
+
+        flagged_trace = next(t for t in chart["data"] if t.get("name") == "Unusual values")
+        assert list(flagged_trace["x"]) == [7, 99, 150]
+        assert list(flagged_trace["y"]) == [500000.0, 500000.0, 500000.0]
+        assert list(flagged_trace["text"]) == ["E007", "E099", "E150"]
+        assert "text" in flagged_trace["mode"]
+
+        sales_id = _upload_csv(client, "sales.csv")
+        trend_resp = client.post(
+            f"/api/v1/datasets/{sales_id}/trends",
+            headers=_headers(),
+            json={"date_column": "date", "value_column": "revenue", "aggregation": "month"},
+        )
+        assert trend_resp.status_code == 200
+        t_chart = trend_resp.json()["chart"]
+        assert t_chart is not None
+        t_flagged = next(t for t in t_chart["data"] if t.get("name") == "Unusual values")
+        assert list(t_flagged["x"]) == ["2025-06"]
+        assert list(t_flagged["y"]) == [5000.0]
+        assert list(t_flagged["text"]) == ["2025-06"]
+        assert t_flagged["mode"] == "markers+text"
+        assert t_chart["layout"]["yaxis"]["separatethousands"] is True

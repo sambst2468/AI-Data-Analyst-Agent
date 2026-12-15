@@ -28,6 +28,15 @@ def test_C01_chart_types_for_every_section_8_shape() -> None:
     assert bar_chart is not None
     assert bar_chart["data"][0]["type"] == "bar"
     assert list(bar_chart["data"][0]["x"]) == ["Engineering", "Support", "Sales", "HR"]
+    assert bar_chart["layout"]["yaxis"]["separatethousands"] is True
+
+    rate_chart = build_chart(
+        None,
+        ["department", "attrition_rate"],
+        [["Sales", 0.3], ["Engineering", 0.15]],
+    )
+    assert rate_chart is not None
+    assert rate_chart["layout"]["yaxis"]["tickformat"] == ".1%"
 
     line_chart = build_chart(
         None,

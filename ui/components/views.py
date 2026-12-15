@@ -4,6 +4,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from app.formatting import format_number, format_table_for_display, is_numeric_value
 from app.schemas.analytics import AnomaliesResponse, TrendsResponse
 from app.schemas.answer import AnswerHistoryItem, AnswerResponse
 from app.schemas.dataset import DatasetDetailResponse, SheetPreview
@@ -25,6 +26,27 @@ def _render_plotly_dict(chart_payload: dict[str, Any] | None, *, chart_key: str)
         st.text("Chart could not be rendered.")
 
 
+def _display_dataframe(columns: list[str], rows: list[list[Any]]) -> pd.DataFrame:
+    formatted_cols, formatted_rows = format_table_for_display(columns, rows)
+    return pd.DataFrame(formatted_rows, columns=formatted_cols)
+
+
+def _format_profile_val(value: Any) -> str:
+    if value is None:
+        return ""
+    if is_numeric_value(value):
+        return format_number(value)
+    return str(value)
+
+
+def _pick_row_identifier(row: dict[str, Any], row_number: int) -> str:
+    for key, val in row.items():
+        lowered = key.lower()
+        if (lowered == "id" or lowered.endswith("_id")) and val is not None:
+            return str(val)
+    return f"row {row_number}"
+
+
 def render_awaiting_sheet_notice(sheet_previews: dict[str, SheetPreview]) -> None:
     """Display raw previews while waiting for the user to select a worksheet."""
     st.info("Select a sheet in the sidebar to process this workbook.")
@@ -44,7 +66,9 @@ def render_overview_tab(detail: DatasetDetailResponse) -> None:
     """Render data preview, column profile, warnings, and cleaning log."""
     st.subheader("Dataset preview")
     if detail.preview:
-        st.dataframe(pd.DataFrame(detail.preview), width="stretch")
+        preview_cols = list(detail.preview[0].keys())
+        preview_rows = [[row.get(col) for col in preview_cols] for row in detail.preview]
+        st.dataframe(_display_dataframe(preview_cols, preview_rows), width="stretch")
     else:
         st.text("No preview rows available.")
 
@@ -55,13 +79,13 @@ def render_overview_tab(detail: DatasetDetailResponse) -> None:
                 "column": col.name,
                 "original_name": col.original_name,
                 "type": col.inferred_type,
-                "null_count": col.null_count,
-                "unique_count": col.unique_count,
-                "min": col.min,
-                "max": col.max,
-                "mean": col.mean,
-                "median": col.median,
-                "std": col.std,
+                "null_count": format_number(col.null_count),
+                "unique_count": format_number(col.unique_count),
+                "min": _format_profile_val(col.min),
+                "max": _format_profile_val(col.max),
+                "mean": _format_profile_val(col.mean),
+                "median": _format_profile_val(col.median),
+                "std": _format_profile_val(col.std),
             }
             for col in detail.profile.columns
         ]
@@ -110,7 +134,7 @@ def render_answer_card(answer: AnswerResponse, *, card_key: str) -> None:
     _render_plotly_dict(answer.chart, chart_key=f"chart_{card_key}")
 
     if answer.columns and answer.rows:
-        st.dataframe(pd.DataFrame(answer.rows, columns=answer.columns), width="stretch")
+        st.dataframe(_display_dataframe(answer.columns, answer.rows), width="stretch")
         if answer.truncated:
             st.text("Result output was capped at 1,000 rows.")
 
@@ -244,17 +268,31 @@ def _render_anomalies_section(
 
     _render_plotly_dict(anom_result.chart, chart_key=f"anom_chart_{detail.dataset_id}")
 
-    flagged_table: list[dict[str, Any]] = []
     for col_res in anom_result.results:
-        for flagged in col_res.flagged:
-            flagged_table.append(
-                {
-                    "column": col_res.column,
-                    "row_number": flagged.row_number,
-                    "value": str(flagged.value),
-                    "reason": flagged.reason,
-                }
+        lower = col_res.thresholds.get("lower")
+        upper = col_res.thresholds.get("upper")
+        if is_numeric_value(lower) and is_numeric_value(upper):
+            st.text(
+                f"Normal IQR bounds for {col_res.column}: "
+                f"{format_number(lower)} to {format_number(upper)}"
             )
+
+    flagged_cols = [res for res in anom_result.results if res.flagged]
+    multi_col = len(flagged_cols) > 1
+    flagged_table: list[dict[str, Any]] = []
+    for col_res in flagged_cols:
+        for flagged in col_res.flagged:
+            entry: dict[str, Any] = {}
+            if multi_col:
+                entry["column"] = col_res.column
+            entry["identifier"] = _pick_row_identifier(flagged.row, flagged.row_number)
+            entry["row_number"] = format_number(flagged.row_number)
+            entry["value"] = (
+                format_number(flagged.value)
+                if is_numeric_value(flagged.value)
+                else str(flagged.value)
+            )
+            flagged_table.append(entry)
     if flagged_table:
         st.dataframe(pd.DataFrame(flagged_table), width="stretch")
     else:
@@ -339,9 +377,9 @@ def _render_trends_section(
         anom_rows = [
             {
                 "period": item.period,
-                "value": item.value,
-                "expected": item.expected,
-                "residual": item.residual,
+                "value": format_number(item.value),
+                "expected": format_number(item.expected),
+                "residual": format_number(item.residual),
                 "reason": item.reason,
             }
             for item in trend_result.anomalies

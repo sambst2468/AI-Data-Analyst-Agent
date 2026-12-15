@@ -4,6 +4,7 @@ from typing import Any
 
 import plotly.graph_objects as go
 
+from app.formatting import is_rate_column
 from app.schemas.plan import ChartSpec
 
 _NON_ADDITIVE_HINTS = (
@@ -217,10 +218,23 @@ def build_chart(
             )
         )
 
+    yaxis_config: dict[str, Any] = {"separatethousands": True, "exponentformat": "none"}
+    if (
+        active_spec.type in {"bar", "line", "scatter"}
+        and active_spec.y
+        and is_rate_column(active_spec.y, col_data[active_spec.y])
+    ):
+        yaxis_config = {"tickformat": ".1%", "hoverformat": ".1%"}
+    elif active_spec.type == "box":
+        box_key = active_spec.y or active_spec.x
+        if box_key and is_rate_column(box_key, col_data[box_key]):
+            yaxis_config = {"tickformat": ".1%", "hoverformat": ".1%"}
+
     figure.update_layout(
         title=active_spec.title,
         xaxis_title=active_spec.x or "",
         yaxis_title=active_spec.y or "",
+        yaxis=yaxis_config,
         template="plotly_white",
     )
     payload: dict[str, Any] = json.loads(figure.to_json())

@@ -266,7 +266,7 @@ def test_R02_report_with_rupee_long_names_and_script_markup(tmp_path: Path) -> N
         assert fallback_dl.status_code == 200
         fallback_text = _extract_pdf_text(fallback_dl.content)
         assert "Chart unavailable" in fallback_text
-        assert "999999" in fallback_text
+        assert "999,999" in fallback_text
 
 
 def test_R03_session_b_reads_session_a_dataset_and_report_returns_404(tmp_path: Path) -> None:
@@ -701,4 +701,86 @@ def test_make_sample_report_generates_pdf(tmp_path: Path) -> None:
     assert pdf_bytes.startswith(b"%PDF-")
     extracted = _extract_pdf_text(pdf_bytes)
     assert "30.0%" in extracted
+    assert "500,000" in extracted
+    assert "500000.0" not in extracted
     assert "Employee Attrition" in extracted or "attrition" in extracted.lower()
+    assert "39,375 to 80,375" in extracted
+
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    assert len(reader.pages) >= 1
+    for page_idx, page in enumerate(reader.pages, start=1):
+        page_text = page.extract_text() or ""
+        assert f"Page {page_idx}" in page_text
+
+
+def test_pdf_formats_rates_thousands_anomaly_table_and_margins(tmp_path: Path) -> None:
+    from app.reports.generator import _compute_col_widths
+
+    widths = _compute_col_widths(
+        ["department_name", "attrition_rate", "salary"],
+        [["VeryLongDepartmentNameHere_XYZ", "30.0%", "500,000"]],
+        usable_width=480.0,
+    )
+    assert len(widths) == 3
+    assert sum(widths) == pytest.approx(480.0)
+
+    fake_llm = FakeLLM(
+        structured_responses=[
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code=(
+                    "SELECT department, "
+                    "ROUND(AVG(CASE WHEN attrition = 'Yes' THEN 1.0 ELSE 0.0 END), 4) "
+                    "AS attrition_rate "
+                    "FROM data GROUP BY department ORDER BY attrition_rate DESC"
+                ),
+            ),
+            AnalysisPlan(intent="anomaly", columns=["salary"]),
+        ],
+        insight_responses=[InsightList(insights=[]), InsightList(insights=[])],
+    )
+    app = _build_app(tmp_path, fake_llm)
+    with TestClient(app) as client:
+        up = client.post(
+            "/api/v1/datasets",
+            headers=_headers(),
+            files={"file": ("hr.csv", (FIXTURES_DIR / "hr.csv").read_bytes(), "text/csv")},
+        )
+        dataset_id = up.json()["dataset_id"]
+        q1 = client.post(
+            f"/api/v1/datasets/{dataset_id}/ask",
+            headers=_headers(),
+            json={"question": "Attrition rate by department?"},
+        )
+        q2 = client.post(
+            f"/api/v1/datasets/{dataset_id}/ask",
+            headers=_headers(),
+            json={"question": "Find unusual salaries"},
+        )
+        rep = client.post(
+            "/api/v1/reports",
+            headers=_headers(),
+            json={
+                "dataset_id": dataset_id,
+                "answer_ids": [q1.json()["answer_id"], q2.json()["answer_id"]],
+                "title": "Formatting Verification Report",
+            },
+        )
+        dl = client.get(rep.json()["download_url"], headers=_headers())
+        assert dl.status_code == 200
+        pdf_reader = PdfReader(io.BytesIO(dl.content))
+        full_text = " ".join((p.extract_text() or "") for p in pdf_reader.pages)
+        normalized_text = " ".join(full_text.split())
+        assert "Sales 30.0%" in normalized_text
+        assert "0.3 " not in normalized_text
+        assert (
+            "3 unusual values in salary, outside the usual range of 39,375 to 80,375: "
+            "E007, E099 and E150 (each 500,000)."
+        ) in normalized_text
+        assert "Normal IQR bounds for salary: 39,375 to 80,375" in normalized_text
+        assert "The normal salary lower bound is 39,375." in normalized_text
+        assert "E007 7 500,000" in normalized_text
+        assert "Unusual value (" not in normalized_text
+        for idx, page in enumerate(pdf_reader.pages, start=1):
+            assert f"Page {idx}" in (page.extract_text() or "")

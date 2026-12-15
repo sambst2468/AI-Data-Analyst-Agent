@@ -16,8 +16,17 @@ from reportlab.lib.units import inch
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.pdfmetrics import registerFontFamily
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import (
+    Image,
+    KeepTogether,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
 
+from app.formatting import format_number, format_table_for_display
 from app.schemas.answer import AnswerHistoryItem
 from app.schemas.dataset import CleaningMetadata, DatasetProfile
 
@@ -29,6 +38,15 @@ _MAX_PDF_TABLE_COLS = 8
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 ChartRenderer = Callable[[dict[str, Any]], bytes]
+
+
+def _draw_page_footer(pdf_canvas: Any, _doc: Any) -> None:
+    pdf_canvas.saveState()
+    pdf_canvas.setFont(_FONT_REGULAR, 8)
+    pdf_canvas.setFillColor(colors.HexColor("#4b5563"))
+    page_text = f"Page {pdf_canvas.getPageNumber()}"
+    pdf_canvas.drawRightString(float(letter[0]) - 0.65 * inch, 0.4 * inch, page_text)
+    pdf_canvas.restoreState()
 
 
 def ensure_unicode_fonts() -> None:
@@ -66,7 +84,7 @@ def render_plotly_chart_png(chart_payload: dict[str, Any]) -> bytes:
         [sys.executable, "-c", script],
         input=json.dumps(chart_payload).encode("utf-8"),
         capture_output=True,
-        timeout=30,
+        timeout=60,
         check=True,
     )
     return completed.stdout
@@ -91,6 +109,7 @@ def _build_styles() -> dict[str, ParagraphStyle]:
         leading=20,
         textColor=colors.HexColor("#111827"),
         spaceAfter=6,
+        keepWithNext=True,
     )
     heading2 = ParagraphStyle(
         "ReportSection",
@@ -101,6 +120,7 @@ def _build_styles() -> dict[str, ParagraphStyle]:
         textColor=colors.HexColor("#111827"),
         spaceBefore=10,
         spaceAfter=4,
+        keepWithNext=True,
     )
     muted = ParagraphStyle(
         "ReportMuted",
@@ -108,6 +128,13 @@ def _build_styles() -> dict[str, ParagraphStyle]:
         fontSize=8.5,
         leading=11.5,
         textColor=colors.HexColor("#4b5563"),
+    )
+    label = ParagraphStyle(
+        "ReportLabel",
+        parent=muted,
+        fontName=_FONT_BOLD,
+        textColor=colors.HexColor("#374151"),
+        keepWithNext=True,
     )
     code_style = ParagraphStyle(
         "ReportCode",
@@ -117,6 +144,7 @@ def _build_styles() -> dict[str, ParagraphStyle]:
         leading=11,
         backColor=colors.HexColor("#f3f4f6"),
         borderPadding=4,
+        splitLongWords=True,
     )
     cell_style = ParagraphStyle(
         "ReportTableCell",
@@ -124,6 +152,7 @@ def _build_styles() -> dict[str, ParagraphStyle]:
         fontSize=8.0,
         leading=10.5,
         spaceAfter=0,
+        splitLongWords=True,
     )
     cell_header = ParagraphStyle(
         "ReportTableHeader",
@@ -136,10 +165,36 @@ def _build_styles() -> dict[str, ParagraphStyle]:
         "section": heading2,
         "body": normal,
         "muted": muted,
+        "label": label,
         "code": code_style,
         "cell": cell_style,
         "cell_header": cell_header,
     }
+
+
+def _compute_col_widths(
+    columns: list[str],
+    formatted_rows: list[list[str]],
+    usable_width: float,
+) -> list[float]:
+    weights: list[float] = []
+    for idx, col in enumerate(columns):
+        cell_lengths = [len(col)] + [
+            min(len(row[idx]), 40) for row in formatted_rows if idx < len(row)
+        ]
+        weights.append(float(max(6, max(cell_lengths))))
+    total_weight = sum(weights) or float(len(columns))
+    return [usable_width * (weight / total_weight) for weight in weights]
+
+
+def _extract_iqr_bounds_note(assumptions: list[str], answer_text: str) -> str | None:
+    for item in assumptions:
+        if item.lower().startswith("normal iqr bounds"):
+            return item
+    match = re.search(r"outside the usual range of ([^:]+):", answer_text)
+    if match:
+        return f"Normal IQR range: {match.group(1)}"
+    return None
 
 
 def _build_result_table(
@@ -147,13 +202,15 @@ def _build_result_table(
     rows: list[list[Any]],
     styles: dict[str, ParagraphStyle],
     usable_width: float,
+    *,
+    bounds_note: str | None = None,
 ) -> list[Any]:
-    elements: list[Any] = []
     if not columns or not rows:
-        return elements
+        return []
 
-    display_cols = columns[:_MAX_PDF_TABLE_COLS]
-    display_rows = [row[:_MAX_PDF_TABLE_COLS] for row in rows[:_MAX_PDF_TABLE_ROWS]]
+    formatted_cols, formatted_rows = format_table_for_display(columns, rows)
+    display_cols = formatted_cols[:_MAX_PDF_TABLE_COLS]
+    display_rows = [row[:_MAX_PDF_TABLE_COLS] for row in formatted_rows[:_MAX_PDF_TABLE_ROWS]]
 
     table_data: list[list[Paragraph]] = [
         [Paragraph(escape_pdf_text(col), styles["cell_header"]) for col in display_cols]
@@ -167,8 +224,8 @@ def _build_result_table(
             ]
         )
 
-    col_width = usable_width / len(display_cols)
-    table = Table(table_data, colWidths=[col_width] * len(display_cols), repeatRows=1)
+    col_widths = _compute_col_widths(display_cols, display_rows, usable_width)
+    table = Table(table_data, colWidths=col_widths, repeatRows=1)
     table.setStyle(
         TableStyle(
             [
@@ -182,17 +239,21 @@ def _build_result_table(
             ]
         )
     )
-    elements.append(table)
+
+    block: list[Any] = []
+    if bounds_note:
+        block.append(Paragraph(escape_pdf_text(bounds_note), styles["label"]))
+    block.append(table)
 
     notes: list[str] = []
     if len(rows) > _MAX_PDF_TABLE_ROWS:
-        notes.append(f"Showing first {_MAX_PDF_TABLE_ROWS} of {len(rows)} rows.")
+        notes.append(f"Showing first {_MAX_PDF_TABLE_ROWS} of {len(rows):,} rows.")
     if len(columns) > _MAX_PDF_TABLE_COLS:
-        notes.append(f"Showing first {_MAX_PDF_TABLE_COLS} of {len(columns)} columns.")
+        notes.append(f"Showing first {_MAX_PDF_TABLE_COLS} of {len(columns):,} columns.")
     if notes:
-        elements.append(Spacer(1, 3))
-        elements.append(Paragraph(escape_pdf_text(" ".join(notes)), styles["muted"]))
-    return elements
+        block.append(Spacer(1, 3))
+        block.append(Paragraph(escape_pdf_text(" ".join(notes)), styles["muted"]))
+    return [KeepTogether(block)]
 
 
 def build_pdf_report(
@@ -223,7 +284,8 @@ def build_pdf_report(
         bottomMargin=0.65 * inch,
         title=title,
     )
-    usable_width = float(letter[0] - 1.3 * inch)
+    frame_width = max(100.0, float(doc.width) - 12.0)
+
     story: list[Any] = [
         Paragraph(escape_pdf_text(title), styles["title"]),
         Paragraph(f"Generated: {escape_pdf_text(timestamp)}", styles["muted"]),
@@ -234,8 +296,8 @@ def build_pdf_report(
     sheet_info = f" | Sheet: {escape_pdf_text(sheet_name)}" if sheet_name else ""
     summary_line = (
         f"File: {escape_pdf_text(dataset_name)}{sheet_info} | "
-        f"Rows: {profile.rows} | Columns: {profile.cols} | "
-        f"Exact duplicate rows: {profile.duplicate_rows}"
+        f"Rows: {format_number(profile.rows)} | Columns: {format_number(profile.cols)} | "
+        f"Exact duplicate rows: {format_number(profile.duplicate_rows)}"
     )
     story.append(Paragraph(summary_line, styles["body"]))
 
@@ -265,18 +327,19 @@ def build_pdf_report(
     for idx, item in enumerate(answers, start=1):
         resp = item.response
         story.append(
-            Paragraph(
-                f"Q{idx}: {escape_pdf_text(item.question)}",
-                styles["section"],
+            KeepTogether(
+                [
+                    Paragraph(f"Q{idx}: {escape_pdf_text(item.question)}", styles["section"]),
+                    Paragraph(escape_pdf_text(resp.text, preserve_newlines=True), styles["body"]),
+                ]
             )
         )
-        story.append(Paragraph(escape_pdf_text(resp.text, preserve_newlines=True), styles["body"]))
 
         if resp.chart is not None:
             try:
                 png_bytes = renderer(resp.chart)
                 story.append(Spacer(1, 4))
-                chart_width = min(usable_width, 6.2 * inch)
+                chart_width = min(frame_width, 6.2 * inch)
                 chart_height = chart_width * 0.5625
                 story.append(Image(io.BytesIO(png_bytes), width=chart_width, height=chart_height))
                 story.append(Spacer(1, 4))
@@ -290,43 +353,68 @@ def build_pdf_report(
                 )
 
         if resp.columns and resp.rows:
+            is_anom_table = "identifier" in resp.columns and "value" in resp.columns
+            bounds_note = (
+                _extract_iqr_bounds_note(resp.assumptions, resp.text) if is_anom_table else None
+            )
             story.append(Spacer(1, 4))
-            story.extend(_build_result_table(resp.columns, resp.rows, styles, usable_width))
+            story.extend(
+                _build_result_table(
+                    resp.columns,
+                    resp.rows,
+                    styles,
+                    frame_width,
+                    bounds_note=bounds_note,
+                )
+            )
 
         if resp.code:
             story.append(Spacer(1, 4))
             engine_label = escape_pdf_text((resp.engine or "query").upper())
-            story.append(Paragraph(f"Query ({engine_label}):", styles["muted"]))
-            story.append(
-                Paragraph(escape_pdf_text(resp.code, preserve_newlines=True), styles["code"])
-            )
+            code_block = [
+                Paragraph(f"Query ({engine_label}):", styles["label"]),
+                Paragraph(escape_pdf_text(resp.code, preserve_newlines=True), styles["code"]),
+            ]
+            if len(resp.code.splitlines()) <= 25:
+                story.append(KeepTogether(code_block))
+            else:
+                story.extend(code_block)
 
         if resp.assumptions:
             story.append(Spacer(1, 4))
-            story.append(Paragraph("Assumptions:", styles["muted"]))
+            assumption_block = [Paragraph("Assumptions:", styles["label"])]
             for assumption in resp.assumptions:
-                story.append(Paragraph(f"- {escape_pdf_text(assumption)}", styles["body"]))
+                assumption_block.append(
+                    Paragraph(f"- {escape_pdf_text(assumption)}", styles["body"])
+                )
+            story.append(KeepTogether(assumption_block))
 
         if resp.insights:
             story.append(Spacer(1, 4))
-            story.append(Paragraph("Insights:", styles["muted"]))
+            insight_block = [Paragraph("Insights:", styles["label"])]
             for insight in resp.insights:
                 itype = escape_pdf_text(str(insight.get("type", "observation")))
                 itext = escape_pdf_text(str(insight.get("text", "")))
-                story.append(Paragraph(f"- [{itype}] {itext}", styles["body"]))
+                insight_block.append(Paragraph(f"- [{itype}] {itext}", styles["body"]))
+            story.append(KeepTogether(insight_block))
 
         story.append(Spacer(1, 8))
 
-    story.append(Paragraph("Limitations", styles["section"]))
     story.append(
-        Paragraph(
-            "All metrics and tables are computed strictly from the cleaned uploaded dataset using "
-            "read-only queries and deterministic statistical engines. Query results are capped at "
-            "1,000 rows overall and PDF tables display up to 20 rows per question. Observed "
-            "patterns or anomalies reflect statistical associations, not proven causation.",
-            styles["muted"],
+        KeepTogether(
+            [
+                Paragraph("Limitations", styles["section"]),
+                Paragraph(
+                    "All metrics and tables are computed strictly from the cleaned uploaded "
+                    "dataset using read-only queries and deterministic statistical engines. Query "
+                    "results are capped at 1,000 rows overall and PDF tables display up to 20 "
+                    "rows per question. Observed patterns or anomalies reflect statistical "
+                    "associations, not proven causation.",
+                    styles["muted"],
+                ),
+            ]
         )
     )
 
-    doc.build(story)
+    doc.build(story, onFirstPage=_draw_page_footer, onLaterPages=_draw_page_footer)
     return output_path

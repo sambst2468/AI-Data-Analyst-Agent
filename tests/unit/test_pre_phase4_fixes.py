@@ -26,7 +26,8 @@ def _headers(session_id: str = "sess-p4") -> dict[str, str]:
 
 def test_deterministic_answer_text_rules() -> None:
     assert (
-        build_deterministic_answer_text(["average_salary"], [[66085]]) == "Average salary is 66085."
+        build_deterministic_answer_text(["average_salary"], [[66085]])
+        == "Average salary is 66,085."
     )
     assert (
         build_deterministic_answer_text(["attrition_rate"], [[0.17]]) == "Attrition rate is 17.0%."
@@ -51,7 +52,7 @@ def test_deterministic_answer_text_rules() -> None:
             [["Engineering", 70000], ["Sales", 60000]],
             code="SELECT department, AVG(salary) AS avg_salary FROM data GROUP BY department",
         )
-        == "Engineering has the highest avg salary at 70000."
+        == "Engineering has the highest avg salary at 70,000."
     )
     assert (
         build_deterministic_answer_text(
@@ -482,7 +483,7 @@ def test_orchestrator_uncovered_branches_sheet_pandas_truncated_and_intents(
         assert capped_resp.status_code == 200
         assert capped_resp.json()["truncated"] is True
         assert any("1,000" in w for w in capped_resp.json()["warnings"])
-        assert capped_resp.json()["text"] == "Returned 1000 rows."
+        assert capped_resp.json()["text"] == "Returned 1,000 rows."
 
         summary_resp = client.post(
             f"/api/v1/datasets/{hr_id}/ask",
@@ -499,7 +500,7 @@ def test_orchestrator_uncovered_branches_sheet_pandas_truncated_and_intents(
             json={"question": "Find unusual salaries"},
         )
         assert anom_resp.status_code == 200
-        assert "3 unusual value(s)" in anom_resp.json()["text"]
+        assert "3 unusual values in salary" in anom_resp.json()["text"]
 
     settings_pd = Settings(
         _env_file=None,

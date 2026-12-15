@@ -104,7 +104,7 @@ def _build_trend_chart(
                 x=periods,
                 y=[pt.trend_value for pt in points],
                 mode="lines",
-                name="Theil-Sen trend",
+                name="Trend line",
                 line={"dash": "dash"},
             )
         )
@@ -113,15 +113,23 @@ def _build_trend_chart(
             go.Scatter(
                 x=[item.period for item in anomalies],
                 y=[item.value for item in anomalies],
-                mode="markers",
+                mode="markers+text",
                 name="Unusual values",
-                marker={"size": 11, "color": "red", "symbol": "x"},
+                text=[item.period for item in anomalies],
+                textposition="top center",
+                textfont={"color": "#991b1b", "size": 10},
+                marker={"size": 11, "color": "#dc2626", "symbol": "circle"},
+                cliponaxis=False,
             )
         )
     figure.update_layout(
         title=f"{value_column} trend ({aggregation})",
         xaxis_title=f"Period ({aggregation})",
-        yaxis_title=value_column,
+        yaxis={
+            "title": value_column,
+            "separatethousands": True,
+            "exponentformat": "none",
+        },
         template="plotly_white",
     )
     payload: dict[str, Any] = json.loads(figure.to_json())

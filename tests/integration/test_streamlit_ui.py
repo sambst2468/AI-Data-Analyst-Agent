@@ -303,9 +303,9 @@ def test_R08_streamlit_upload_error_and_answer_rendering() -> None:
             engine="sql",
             code="SELECT department, attrition_rate FROM data",
             columns=["department", "attrition_rate"],
-            rows=[["Sales <script>alert(1)</script>", 30.0]],
+            rows=[["Sales <script>alert(1)</script>", 0.3]],
             chart={
-                "data": [{"type": "bar", "x": ["Sales"], "y": [30.0]}],
+                "data": [{"type": "bar", "x": ["Sales"], "y": [0.3]}],
                 "layout": {"title": {"text": "Attrition Rate"}},
             },
             assumptions=["Attrition rate = leavers / headcount"],
@@ -344,6 +344,11 @@ def test_R08_streamlit_upload_error_and_answer_rendering() -> None:
     assert any("Engine: SQL" in text for text in all_texts)
     assert any("Sales attrition rate is 30.0%." in text for text in all_texts)
     assert any("SELECT department, attrition_rate FROM data" in c.value for c in at.code)
+    assert any(
+        "30.0%" in df.value.to_string()
+        for df in at.dataframe
+        if "attrition_rate" in df.value.columns
+    )
 
     at.chat_input[0].set_value("Break it down <script>alert(1)</script>").run()
     assert not at.exception
@@ -355,6 +360,18 @@ def test_R08_streamlit_upload_error_and_answer_rendering() -> None:
     anom_btn.click().run()
     assert not at.exception
     assert len(fake_client.anomalies_calls) == 1
+    assert any("Normal IQR bounds for salary: 39,375 to 80,375" in e.value for e in at.text)
+    anom_dfs = [
+        df.value
+        for df in at.dataframe
+        if list(df.value.columns) == ["identifier", "row_number", "value"]
+    ]
+    assert anom_dfs
+    assert anom_dfs[0].iloc[0].to_dict() == {
+        "identifier": "E007",
+        "row_number": "7",
+        "value": "500,000",
+    }
 
     trend_btn = next(b for b in at.button if b.label == "Analyze trend")
     trend_btn.click().run()

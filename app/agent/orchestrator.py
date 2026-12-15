@@ -20,6 +20,12 @@ from app.errors import BadRequestError, ConflictError
 from app.execution.models import CodeValidationError, ExecutionResult
 from app.execution.pandas_executor import execute_pandas
 from app.execution.sql_executor import execute_sql
+from app.formatting import (
+    format_number,
+    format_percent_from_ratio,
+    is_numeric_value,
+    is_rate_column,
+)
 from app.llm.base import InvalidLLMOutputError, LLMProvider, LLMUsage
 from app.schemas.analytics import AnomaliesResponse, RenderedInsight
 from app.schemas.answer import AnswerResponse, AnswerTrace
@@ -65,12 +71,17 @@ def _pick_identifier_column(profile: DatasetProfile, available_columns: set[str]
 
 
 def _format_scalar(value: Any) -> str:
-    if _is_numeric(value):
-        fval = float(value)
-        if isinstance(value, int) or fval.is_integer():
-            return str(int(fval))
-        return f"{fval:.2f}".rstrip("0").rstrip(".")
+    if is_numeric_value(value):
+        return format_number(value)
     return redact_text(str(value))
+
+
+def _join_english(items: list[str]) -> str:
+    if len(items) <= 1:
+        return "".join(items)
+    if len(items) == 2:
+        return f"{items[0]} and {items[1]}"
+    return f"{', '.join(items[:-1])} and {items[-1]}"
 
 
 def _build_anomaly_answer_text(
@@ -83,42 +94,51 @@ def _build_anomaly_answer_text(
         for res in anom_resp.results:
             lower = res.thresholds.get("lower")
             upper = res.thresholds.get("upper")
-            if _is_numeric(lower) and _is_numeric(upper):
+            if is_numeric_value(lower) and is_numeric_value(upper):
                 checked_parts.append(
-                    f"{res.column} (normal IQR range {_format_scalar(lower)} "
-                    f"to {_format_scalar(upper)})"
+                    f"{res.column} (usual range {_format_scalar(lower)} to {_format_scalar(upper)})"
                 )
             else:
                 checked_parts.append(res.column)
         if checked_parts:
-            return f"No unusual values detected in {', '.join(checked_parts)}."
-        return "No unusual values detected in eligible numeric columns."
+            return f"No unusual values in {', '.join(checked_parts)}."
+        return "No unusual values in eligible numeric columns."
 
     segments: list[str] = []
     for res in anom_resp.results:
         if res.count == 0:
             continue
+        noun = "unusual value" if res.count == 1 else "unusual values"
         lower = res.thresholds.get("lower")
         upper = res.thresholds.get("upper")
         range_part = (
-            f" (normal IQR range {_format_scalar(lower)} to {_format_scalar(upper)})"
-            if _is_numeric(lower) and _is_numeric(upper)
+            f", outside the usual range of {_format_scalar(lower)} to {_format_scalar(upper)}"
+            if is_numeric_value(lower) and is_numeric_value(upper)
             else ""
         )
-        id_prefix = f"{id_column}: " if id_column else ""
-        item_parts: list[str] = []
+        labels: list[str] = []
+        formatted_vals: list[str] = []
         for item in res.flagged[:10]:
             if id_column and id_column in item.row and item.row[id_column] is not None:
                 row_label = redact_text(str(item.row[id_column]))
             else:
                 row_label = f"row {item.row_number}"
-            item_parts.append(f"{row_label}={_format_scalar(item.value)}")
-        extra = f", and {res.count - 10} more" if res.count > 10 else ""
-        segments.append(
-            f"{res.count} unusual value(s) in {res.column}{range_part}: "
-            f"{id_prefix}{', '.join(item_parts)}{extra}"
-        )
-    return f"Detected {'; '.join(segments)}."
+            labels.append(row_label)
+            formatted_vals.append(_format_scalar(item.value))
+
+        if len(set(formatted_vals)) == 1 and res.count <= 10:
+            if len(labels) == 1:
+                items_summary = f"{labels[0]} ({formatted_vals[0]})"
+            else:
+                items_summary = f"{_join_english(labels)} (each {formatted_vals[0]})"
+        else:
+            paired = [f"{lbl} ({val})" for lbl, val in zip(labels, formatted_vals, strict=True)]
+            items_summary = _join_english(paired)
+            if res.count > 10:
+                items_summary = f"{items_summary}, and {res.count - 10:,} more"
+
+        segments.append(f"{res.count:,} {noun} in {res.column}{range_part}: {items_summary}")
+    return f"{'; '.join(segments)}."
 
 
 def _humanize_metric(col_name: str) -> str:
@@ -126,19 +146,13 @@ def _humanize_metric(col_name: str) -> str:
 
 
 def _format_metric_value(col_name: str, value: Any, col_values: list[Any]) -> str:
-    if not _is_numeric(value):
+    if not is_numeric_value(value):
         return redact_text(str(value))
-    lowered = col_name.lower()
-    if any(hint in lowered for hint in _RATE_HINTS):
-        nums = [float(v) for v in col_values if _is_numeric(v)]
-        scaled = (
-            float(value) * 100.0 if nums and all(0.0 <= v <= 1.0 for v in nums) else float(value)
-        )
-        return f"{scaled:.1f}%"
-    fval = float(value)
-    if isinstance(value, int) or fval.is_integer():
-        return str(int(fval))
-    return f"{fval:.2f}".rstrip("0").rstrip(".")
+    if is_rate_column(col_name, col_values):
+        return format_percent_from_ratio(value)
+    if any(hint in col_name.lower() for hint in _RATE_HINTS):
+        return f"{float(value):,.1f}%"
+    return format_number(value)
 
 
 def _extract_count_pair(
@@ -235,13 +249,13 @@ def build_deterministic_answer_text(
             metric_col, rows[0][metric_idx], col_values[metric_idx]
         )
         count_pair = _extract_count_pair(columns, rows[0], metric_idx)
-        count_suffix = f" ({count_pair[0]} of {count_pair[1]})" if count_pair else ""
+        count_suffix = f" ({count_pair[0]:,} of {count_pair[1]:,})" if count_pair else ""
         return (
             f"{top_label} has the highest {_humanize_metric(metric_col)} "
             f"at {formatted_val}{count_suffix}."
         )
 
-    return f"Returned {len(rows)} rows."
+    return f"Returned {len(rows):,} rows."
 
 
 def _build_profile_summary(profile: DatasetProfile) -> str:
@@ -420,29 +434,49 @@ def ask_question(
             facts = build_facts_from_anomalies(anom_resp, id_column=id_column)
             insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
             _accumulate_usage(total_usage, ins_usage)
+        flagged_cols = [res for res in anom_resp.results if res.flagged]
+        multi_col = len(flagged_cols) > 1
         flagged_rows: list[list[Any]] = []
+        bounds_assumptions: list[str] = list(selected_plan.assumptions)
         for res in anom_resp.results:
+            lower = res.thresholds.get("lower")
+            upper = res.thresholds.get("upper")
+            if is_numeric_value(lower) and is_numeric_value(upper):
+                bounds_note = (
+                    f"Normal IQR bounds for {res.column}: "
+                    f"{_format_scalar(lower)} to {_format_scalar(upper)}"
+                )
+                if bounds_note not in bounds_assumptions:
+                    bounds_assumptions.append(bounds_note)
             for item in res.flagged:
                 row_label = (
                     redact_text(str(item.row[id_column]))
                     if id_column and id_column in item.row and item.row[id_column] is not None
                     else f"row {item.row_number}"
                 )
-                flagged_rows.append(
-                    [res.column, row_label, item.row_number, item.value, item.reason]
-                )
+                if multi_col:
+                    flagged_rows.append([res.column, row_label, item.row_number, item.value])
+                else:
+                    flagged_rows.append([row_label, item.row_number, item.value])
+        anom_columns = (
+            (
+                ["column", "identifier", "row_number", "value"]
+                if multi_col
+                else ["identifier", "row_number", "value"]
+            )
+            if flagged_rows
+            else []
+        )
         response = AnswerResponse(
             answer_id=answer_id,
             conversation_id=resolved_conv_id,
             status="ok",
             text=_build_anomaly_answer_text(anom_resp, id_column),
-            columns=(
-                ["column", "identifier", "row_number", "value", "reason"] if flagged_rows else []
-            ),
+            columns=anom_columns,
             rows=flagged_rows[:1000],
             truncated=len(flagged_rows) > 1000,
             chart=anom_resp.chart,
-            assumptions=selected_plan.assumptions,
+            assumptions=bounds_assumptions,
             insights=[item.model_dump() for item in insights],
             warnings=anom_resp.warnings,
         )

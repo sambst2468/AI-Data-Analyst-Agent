@@ -11,6 +11,7 @@ import plotly.graph_objects as go
 from sklearn.ensemble import IsolationForest
 
 from app.errors import UnprocessableError
+from app.formatting import format_number, is_numeric_value
 from app.schemas.analytics import (
     AnomaliesResponse,
     ColumnAnomalyResult,
@@ -73,21 +74,140 @@ def _compute_modified_z_scores(values: np.ndarray[Any, Any]) -> tuple[np.ndarray
     return np.zeros_like(values, dtype=float), "zero_dispersion"
 
 
+def _pick_id_column(dataframe: pd.DataFrame) -> str | None:
+    for col in dataframe.columns:
+        lowered = str(col).lower()
+        if lowered == "id" or lowered.endswith("_id"):
+            return str(col)
+    return None
+
+
 def _build_univariate_chart(
     dataframe: pd.DataFrame,
     results: list[ColumnAnomalyResult],
 ) -> dict[str, Any] | None:
     if not results:
         return None
-    target_col = results[0].column
+    target_res = next((res for res in results if res.count > 0), results[0])
+    target_col = target_res.column
     if target_col not in dataframe.columns:
         return None
-    series = dataframe[target_col].dropna().astype(float)
+
+    work_df = dataframe.reset_index(drop=True)
+    numeric_series = pd.to_numeric(work_df[target_col], errors="coerce")
+    valid_positions = [
+        int(pos) for pos in np.flatnonzero(numeric_series.notna().to_numpy(dtype=bool))
+    ]
+    if not valid_positions:
+        return None
+
+    id_column = _pick_id_column(work_df)
+    flagged_by_row = {item.row_number: item for item in target_res.flagged}
+
+    normal_x: list[int] = []
+    normal_y: list[float] = []
+    flagged_x: list[int] = []
+    flagged_y: list[float] = []
+    flagged_labels: list[str] = []
+
+    for pos in valid_positions:
+        row_num = pos + 1
+        val = float(numeric_series.iloc[pos])
+        if row_num in flagged_by_row:
+            item = flagged_by_row[row_num]
+            label = (
+                str(item.row[id_column])
+                if id_column and item.row.get(id_column) is not None
+                else f"row {row_num}"
+            )
+            flagged_x.append(row_num)
+            flagged_y.append(val)
+            flagged_labels.append(label)
+        else:
+            normal_x.append(row_num)
+            normal_y.append(val)
+
+    lower = target_res.thresholds.get("lower")
+    upper = target_res.thresholds.get("upper")
+    all_vals = normal_y + flagged_y
+    use_log = (
+        is_numeric_value(upper)
+        and float(upper) > 0.0
+        and bool(flagged_y)
+        and all(v > 0.0 for v in all_vals)
+        and max(abs(v) for v in flagged_y) > 5.0 * float(upper)
+    )
+
     figure = go.Figure()
-    figure.add_trace(go.Box(y=series.tolist(), name=target_col, boxpoints="outliers"))
+    if normal_x:
+        figure.add_trace(
+            go.Scatter(
+                x=normal_x,
+                y=normal_y,
+                mode="markers",
+                name="Normal rows",
+                marker={"color": "#9ca3af", "size": 6, "opacity": 0.75},
+            )
+        )
+
+    range_label: str | None = None
+    if is_numeric_value(lower) and is_numeric_value(upper):
+        band_y0 = float(lower)
+        band_y1 = float(upper)
+        if use_log and band_y0 <= 0.0:
+            min_pos = min(all_vals)
+            band_y0 = max(min_pos * 0.5, 1e-6)
+        range_label = f"Normal range {format_number(lower)} to {format_number(upper)}"
+        figure.add_hrect(
+            y0=band_y0,
+            y1=band_y1,
+            fillcolor="rgba(59, 130, 246, 0.16)",
+            line_width=0,
+            layer="below",
+        )
+        figure.add_trace(
+            go.Scatter(
+                x=[None],
+                y=[None],
+                mode="lines",
+                name=range_label,
+                line={"color": "rgba(59, 130, 246, 0.55)", "width": 10},
+            )
+        )
+
+    if flagged_x:
+        figure.add_trace(
+            go.Scatter(
+                x=flagged_x,
+                y=flagged_y,
+                mode="markers+text",
+                name="Unusual values",
+                text=flagged_labels,
+                textposition="top center",
+                textfont={"color": "#991b1b", "size": 10},
+                marker={"color": "#dc2626", "size": 10, "line": {"color": "#7f1d1d", "width": 1}},
+                cliponaxis=False,
+            )
+        )
+
+    title_text = (
+        f"Unusual values in {target_col} ({range_label})"
+        if range_label
+        else f"Unusual values in {target_col}"
+    )
+    yaxis_config: dict[str, Any] = {
+        "title": target_col,
+        "separatethousands": True,
+        "exponentformat": "none",
+    }
+    if use_log:
+        yaxis_config["type"] = "log"
+
     figure.update_layout(
-        title=f"Unusual values in {target_col}",
-        yaxis_title=target_col,
+        title=title_text,
+        xaxis_title="Row number",
+        yaxis=yaxis_config,
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "xanchor": "left", "x": 0},
         template="plotly_white",
     )
     payload: dict[str, Any] = json.loads(figure.to_json())

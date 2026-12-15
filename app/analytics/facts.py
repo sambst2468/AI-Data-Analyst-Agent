@@ -1,6 +1,7 @@
 from typing import Any, Literal
 
 from app.agent.redactor import redact_text
+from app.formatting import format_number, is_numeric_value
 from app.schemas.analytics import AnomaliesResponse, FactItem, TrendsResponse
 from app.schemas.dataset import DatasetProfile
 
@@ -62,19 +63,16 @@ def _find_sample_size(columns: list[str], row: list[Any]) -> int | None:
 def format_fact_value(fact: FactItem) -> str:
     """Format a grounded FactItem value for deterministic insight rendering."""
     val = fact.value
-    if fact.format == "p_value" and _is_numeric(val):
+    if fact.format == "p_value" and is_numeric_value(val):
         return format_p_value(float(val))
-    if fact.format == "percent" and _is_numeric(val):
-        return f"{float(val):.1f}%"
-    if fact.format == "integer" and _is_numeric(val):
-        return str(int(val))
-    if fact.format == "currency" and _is_numeric(val):
+    if fact.format == "percent" and is_numeric_value(val):
+        return f"{float(val):,.1f}%"
+    if fact.format == "integer" and is_numeric_value(val):
+        return f"{int(val):,}"
+    if fact.format == "currency" and is_numeric_value(val):
         return f"{float(val):,.2f}"
-    if _is_numeric(val):
-        fval = float(val)
-        if fval.is_integer():
-            return str(int(fval))
-        return f"{fval:.2f}".rstrip("0").rstrip(".")
+    if is_numeric_value(val):
+        return format_number(val)
     return str(val)
 
 
