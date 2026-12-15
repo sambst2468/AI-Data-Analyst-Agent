@@ -1,10 +1,12 @@
 import io
+import shutil
 import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 from pypdf import PdfReader
 
@@ -604,3 +606,99 @@ def test_R07_expired_data_cleanup(tmp_path: Path) -> None:
         )
     finally:
         check_engine.dispose()
+
+
+def _find_chrome_binary() -> bool:
+    for candidate in ("google-chrome", "chromium", "chromium-browser", "chrome"):
+        if shutil.which(candidate):
+            return True
+    known_paths = (
+        Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+        Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        Path("/usr/bin/google-chrome"),
+        Path("/usr/bin/chromium"),
+        Path("/usr/bin/chromium-browser"),
+        Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    )
+    if any(path.exists() for path in known_paths):
+        return True
+    try:
+        from choreographer.browsers.chromium import ChromiumBrowser
+
+        return bool(ChromiumBrowser.find_browser())
+    except Exception:
+        return False
+
+
+def test_pdf_embeds_real_chart_image_via_kaleido(tmp_path: Path) -> None:
+    if not _find_chrome_binary():
+        pytest.skip("Chrome/Chromium binary not available for Kaleido chart rendering.")
+
+    fake_llm = FakeLLM(
+        structured_responses=[
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code=(
+                    "SELECT department, "
+                    "ROUND(AVG(CASE WHEN attrition = 'Yes' THEN 1.0 ELSE 0.0 END), 4) "
+                    "AS attrition_rate "
+                    "FROM data GROUP BY department ORDER BY attrition_rate DESC"
+                ),
+                chart=ChartSpec(
+                    type="bar",
+                    x="department",
+                    y="attrition_rate",
+                    title="Attrition by Department",
+                ),
+            )
+        ],
+        insight_responses=[InsightList(insights=[])],
+    )
+    app = _build_app(tmp_path, fake_llm)
+    with TestClient(app) as client:
+        up = client.post(
+            "/api/v1/datasets",
+            headers=_headers(),
+            files={"file": ("hr.csv", (FIXTURES_DIR / "hr.csv").read_bytes(), "text/csv")},
+        )
+        dataset_id = up.json()["dataset_id"]
+        ask_resp = client.post(
+            f"/api/v1/datasets/{dataset_id}/ask",
+            headers=_headers(),
+            json={"question": "Which department has the highest attrition rate?"},
+        )
+        assert ask_resp.status_code == 200
+        assert ask_resp.json()["chart"] is not None
+
+        rep_resp = client.post(
+            "/api/v1/reports",
+            headers=_headers(),
+            json={
+                "dataset_id": dataset_id,
+                "answer_ids": [ask_resp.json()["answer_id"]],
+                "title": "Real Chart Image Verification",
+            },
+        )
+        assert rep_resp.status_code == 200
+        dl_resp = client.get(rep_resp.json()["download_url"], headers=_headers())
+        assert dl_resp.status_code == 200
+
+        reader = PdfReader(io.BytesIO(dl_resp.content))
+        extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
+        total_images = sum(len(page.images) for page in reader.pages)
+        assert "Chart unavailable" not in extracted
+        assert total_images >= 1
+        assert any(len(img.data) > 1000 for page in reader.pages for img in page.images)
+
+
+def test_make_sample_report_generates_pdf(tmp_path: Path) -> None:
+    from scripts.make_sample_report import make_sample_report
+
+    out_pdf = make_sample_report(output_path=tmp_path / "sample_report.pdf")
+    assert out_pdf.exists()
+    pdf_bytes = out_pdf.read_bytes()
+    assert pdf_bytes.startswith(b"%PDF-")
+    extracted = _extract_pdf_text(pdf_bytes)
+    assert "30.0%" in extracted
+    assert "Employee Attrition" in extracted or "attrition" in extracted.lower()
