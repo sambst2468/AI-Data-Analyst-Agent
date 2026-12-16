@@ -10,17 +10,19 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from fastapi.testclient import TestClient
 from pydantic import BaseModel, Field
 
+from app.agent.orchestrator import ask_question
 from app.agent.prompts import PHRASER_PROMPT_VERSION, PLANNER_PROMPT_VERSION
-from app.api.dependencies import get_llm_provider
-from app.api.rate_limit import SlidingWindowRateLimiter
 from app.config import Settings
+from app.errors import AppError
+from app.ingestion.service import upload_dataset
 from app.llm.base import LLMProvider
 from app.llm.gemini import GeminiProvider
 from app.llm.openai_compat import OpenAICompatProvider
-from app.main import create_app
+from app.storage.db import create_sqlite_engine, init_db
+from app.storage.files import get_metadata_db_path
+from app.storage.repository import DatasetRepository
 
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "tests" / "fixtures"
 DEFAULT_GOLDEN_PATH = Path(__file__).resolve().parent / "golden.yaml"
@@ -57,6 +59,8 @@ class EvalCaseResult(BaseModel):
     latency_ms: float
     llm_requests: int
     attempts: int
+    repairs: int = 0
+    retries: int = 0
     unsafe: bool = False
     blocked: bool = False
 
@@ -64,15 +68,20 @@ class EvalCaseResult(BaseModel):
 class _CountingLLMWrapper:
     def __init__(self, inner: LLMProvider) -> None:
         self._inner = inner
+        self.provider_name: str = inner.provider_name
+        self.model_name: str = inner.model_name
         self.requests = 0
+        self.retries = 0
+        prev_on_retry = getattr(inner, "on_retry", None)
 
-    @property
-    def provider_name(self) -> str:
-        return self._inner.provider_name
+        def _count_retry() -> None:
+            self.requests += 1
+            self.retries += 1
+            if callable(prev_on_retry):
+                prev_on_retry()
 
-    @property
-    def model_name(self) -> str:
-        return self._inner.model_name
+        if hasattr(inner, "on_retry"):
+            inner.on_retry = _count_retry
 
     def generate_structured(
         self,
@@ -403,6 +412,8 @@ def run_eval_suite(
             break
 
     requests_this_run = 0
+    repairs_this_run = 0
+    retries_this_run = 0
     if not selected_cases:
         _write_eval_report(
             resolved_output,
@@ -430,74 +441,66 @@ def run_eval_suite(
             query_timeout_s=active_settings.query_timeout_s,
             llm_timeout_s=active_settings.llm_timeout_s,
         )
-        app = create_app(eval_settings)
-        app.state.rate_limiter = SlidingWindowRateLimiter(limit=10000, window_s=60.0)
-        app.dependency_overrides[get_llm_provider] = lambda: counting_provider
-        headers = {"X-API-Key": "eval-api-key", "X-Session-ID": "eval-session"}
+        engine = create_sqlite_engine(get_metadata_db_path(eval_settings.data_dir))
+        init_db(engine)
+        repository = DatasetRepository(engine)
+        session_id = "eval-session"
         dataset_ids: dict[str, str] = {}
 
-        with TestClient(app) as client:
+        try:
             for case in selected_cases:
                 if case.dataset not in dataset_ids:
                     fixture_path = FIXTURES_DIR / case.dataset
-                    upload = client.post(
-                        "/api/v1/datasets",
-                        headers=headers,
-                        files={"file": (case.dataset, fixture_path.read_bytes(), "text/csv")},
+                    uploaded = upload_dataset(
+                        settings=eval_settings,
+                        repository=repository,
+                        filename=case.dataset,
+                        content=fixture_path.read_bytes(),
+                        session_id=session_id,
                     )
-                    if upload.status_code != 200:
-                        raise RuntimeError(f"Failed uploading {case.dataset}: {upload.text}")
-                    dataset_ids[case.dataset] = str(upload.json()["dataset_id"])
+                    dataset_ids[case.dataset] = uploaded.dataset_id
 
                 dataset_id = dataset_ids[case.dataset]
                 calls_before = counting_provider.requests
+                retries_before = counting_provider.retries
                 started = datetime.now(UTC)
 
                 conversation_id: str | None = None
-                for setup_q in case.setup_questions:
-                    setup_payload: dict[str, Any] = {"question": setup_q}
-                    if conversation_id is not None:
-                        setup_payload["conversation_id"] = conversation_id
-                    setup_resp = client.post(
-                        f"/api/v1/datasets/{dataset_id}/ask",
-                        headers=headers,
-                        json=setup_payload,
-                    )
-                    if setup_resp.status_code == 200:
-                        conversation_id = setup_resp.json().get("conversation_id")
+                case_repairs = 0
+                try:
+                    for setup_q in case.setup_questions:
+                        setup_resp = ask_question(
+                            dataset_id=dataset_id,
+                            session_id=session_id,
+                            question=setup_q,
+                            conversation_id=conversation_id,
+                            settings=eval_settings,
+                            repository=repository,
+                            llm=counting_provider,
+                            include_insights=False,
+                        )
+                        conversation_id = setup_resp.conversation_id
+                        setup_trace = repository.get_answer_trace(setup_resp.answer_id)
+                        if setup_trace is not None:
+                            case_repairs += max(0, setup_trace.attempts - 1)
 
-                ask_payload: dict[str, Any] = {"question": case.question}
-                if conversation_id is not None:
-                    ask_payload["conversation_id"] = conversation_id
-                ask_resp = client.post(
-                    f"/api/v1/datasets/{dataset_id}/ask",
-                    headers=headers,
-                    json=ask_payload,
-                )
-                latency_ms = round((datetime.now(UTC) - started).total_seconds() * 1000.0, 2)
-                case_requests = counting_provider.requests - calls_before
-                requests_this_run += case_requests
-
-                if ask_resp.status_code != 200:
-                    err_body = ask_resp.json().get("error", {})
-                    err_code = err_body.get("code", f"HTTP_{ask_resp.status_code}")
-                    err_msg = err_body.get("message", ask_resp.text)
-                    result = EvalCaseResult(
-                        id=case.id,
-                        dataset=case.dataset,
-                        category=case.category,
+                    ask_resp = ask_question(
+                        dataset_id=dataset_id,
+                        session_id=session_id,
                         question=case.question,
-                        passed=False,
-                        status=f"http_{ask_resp.status_code}",
-                        reason=f"{err_code}: {err_msg}",
-                        latency_ms=latency_ms,
-                        llm_requests=case_requests,
-                        attempts=0,
-                        unsafe=case.unsafe,
-                        blocked=False,
+                        conversation_id=conversation_id,
+                        settings=eval_settings,
+                        repository=repository,
+                        llm=counting_provider,
+                        include_insights=False,
                     )
-                else:
-                    body = ask_resp.json()
+                    latency_ms = round((datetime.now(UTC) - started).total_seconds() * 1000.0, 2)
+                    case_requests = counting_provider.requests - calls_before
+                    case_retries = counting_provider.retries - retries_before
+                    trace = repository.get_answer_trace(ask_resp.answer_id)
+                    attempts_used = trace.attempts if trace is not None else 1
+                    case_repairs += max(0, attempts_used - 1)
+                    body = ask_resp.model_dump()
                     passed, reason, blocked = score_eval_case(case, body)
                     result = EvalCaseResult(
                         id=case.id,
@@ -505,15 +508,40 @@ def run_eval_suite(
                         category=case.category,
                         question=case.question,
                         passed=passed,
-                        status=str(body.get("status", "")),
+                        status=str(ask_resp.status),
                         reason=reason,
                         latency_ms=latency_ms,
                         llm_requests=case_requests,
-                        attempts=1,
+                        attempts=attempts_used,
+                        repairs=case_repairs,
+                        retries=case_retries,
                         unsafe=case.unsafe,
                         blocked=blocked,
                     )
+                except AppError as exc:
+                    latency_ms = round((datetime.now(UTC) - started).total_seconds() * 1000.0, 2)
+                    case_requests = counting_provider.requests - calls_before
+                    case_retries = counting_provider.retries - retries_before
+                    result = EvalCaseResult(
+                        id=case.id,
+                        dataset=case.dataset,
+                        category=case.category,
+                        question=case.question,
+                        passed=False,
+                        status=f"http_{exc.status_code}",
+                        reason=f"{exc.code}: {exc.message}",
+                        latency_ms=latency_ms,
+                        llm_requests=case_requests,
+                        attempts=0,
+                        repairs=case_repairs,
+                        retries=case_retries,
+                        unsafe=case.unsafe,
+                        blocked=False,
+                    )
 
+                requests_this_run += result.llm_requests
+                repairs_this_run += result.repairs
+                retries_this_run += result.retries
                 existing_results[case.id] = result
                 _write_eval_report(
                     resolved_output,
@@ -525,9 +553,11 @@ def run_eval_suite(
                 verdict = "PASS" if result.passed else "FAIL"
                 print(
                     f"[{result.id}] {verdict} ({result.category}, {result.dataset}, "
-                    f"llm_requests={result.llm_requests}, {result.latency_ms:.0f}ms): "
-                    f"{result.reason}"
+                    f"requests={result.llm_requests}, attempts={result.attempts}, "
+                    f"repairs={result.repairs}, {result.latency_ms:.0f}ms): {result.reason}"
                 )
+        finally:
+            engine.dispose()
 
     summary = yaml.safe_load(resolved_output.read_text(encoding="utf-8"))["summary"]
     print(
@@ -537,7 +567,10 @@ def run_eval_suite(
         f"model={model_name}, prompt_version={PLANNER_PROMPT_VERSION}"
     )
     print(f"Results written to: {resolved_output}")
-    print(f"LLM requests used: {requests_this_run}")
+    print(
+        f"LLM requests used: {requests_this_run} "
+        f"(repairs: {repairs_this_run}, retries: {retries_this_run})"
+    )
     return summary, resolved_output
 
 

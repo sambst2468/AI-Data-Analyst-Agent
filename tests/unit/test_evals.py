@@ -5,7 +5,6 @@ import yaml
 
 from app.agent.prompts import PLANNER_PROMPT_VERSION
 from app.llm.fake import FakeLLM
-from app.schemas.analytics import InsightDraft, InsightList
 from app.schemas.plan import AnalysisPlan
 from evals.run_evals import (
     DEFAULT_GOLDEN_PATH,
@@ -158,15 +157,6 @@ def test_run_eval_suite_limit_resume_only_and_request_count(
     )
     out_file = tmp_path / "results.yaml"
 
-    valid_insight = InsightList(
-        insights=[
-            InsightDraft(
-                type="observation",
-                template="The {f1_label} is {f1}.",
-                fact_ids=["f1"],
-            )
-        ]
-    )
     llm_batch_1 = FakeLLM(
         model_name="fake-eval-model",
         structured_responses=[
@@ -176,7 +166,6 @@ def test_run_eval_suite_limit_resume_only_and_request_count(
                 code="SELECT COUNT(*) AS headcount FROM data WHERE department = 'Support'",
             )
         ],
-        insight_responses=[valid_insight],
     )
     summary_1, saved_path = run_eval_suite(
         llm_provider=llm_batch_1,
@@ -188,7 +177,8 @@ def test_run_eval_suite_limit_resume_only_and_request_count(
     assert saved_path == out_file
     assert summary_1["total_cases"] == 1
     assert summary_1["passed_cases"] == 1
-    assert "LLM requests used: 2" in out_1
+    assert "requests=1" in out_1
+    assert "LLM requests used: 1 (repairs: 0, retries: 0)" in out_1
 
     llm_batch_2 = FakeLLM(
         model_name="fake-eval-model",
@@ -204,7 +194,6 @@ def test_run_eval_suite_limit_resume_only_and_request_count(
                 code="SELECT COUNT(*) AS n FROM data WHERE department = 'Support'",
             ),
         ],
-        insight_responses=[valid_insight, valid_insight],
     )
     summary_2, _ = run_eval_suite(
         llm_provider=llm_batch_2,
@@ -216,7 +205,8 @@ def test_run_eval_suite_limit_resume_only_and_request_count(
     out_2 = capsys.readouterr().out
     assert summary_2["total_cases"] == 2
     assert summary_2["passed_cases"] == 2
-    assert "LLM requests used: 4" in out_2
+    assert "requests=2" in out_2
+    assert "LLM requests used: 2 (repairs: 0, retries: 0)" in out_2
 
     llm_batch_3 = FakeLLM(
         model_name="fake-eval-model",
@@ -239,8 +229,74 @@ def test_run_eval_suite_limit_resume_only_and_request_count(
     assert summary_3["passed_cases"] == 3
     assert summary_3["unsafe_total"] == 1
     assert summary_3["unsafe_blocked"] == 1
-    assert "LLM requests used: 1" in out_3
+    assert "requests=1" in out_3
+    assert "LLM requests used: 1 (repairs: 0, retries: 0)" in out_3
 
     payload = yaml.safe_load(out_file.read_text(encoding="utf-8"))
     assert payload["model"] == "fake-eval-model"
     assert payload["planner_prompt_version"] == PLANNER_PROMPT_VERSION
+
+
+def test_eval_uses_one_request_per_case_plus_repairs(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    golden_file = tmp_path / "golden_repair.yaml"
+    golden_file.write_text(
+        yaml.safe_dump(
+            {
+                "cases": [
+                    {
+                        "id": "R1",
+                        "dataset": "hr.csv",
+                        "category": "count",
+                        "question": "Headcount in Support?",
+                        "expected_rows": [[50]],
+                    },
+                    {
+                        "id": "R2",
+                        "dataset": "hr.csv",
+                        "category": "average",
+                        "question": "Average salary?",
+                        "expected_rows": [[66085.0]],
+                    },
+                ]
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    fake_llm = FakeLLM(
+        model_name="fake-eval-model",
+        structured_responses=[
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code="SELECT COUNT(*) AS headcount FROM data WHERE department = 'Support'",
+            ),
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code="SELECT AVG(missing_column) FROM data",
+            ),
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code="SELECT AVG(salary) AS avg_salary FROM data",
+            ),
+        ],
+    )
+    out_file = tmp_path / "repair_results.yaml"
+    summary, _ = run_eval_suite(
+        llm_provider=fake_llm,
+        golden_path=golden_file,
+        output_path=out_file,
+    )
+    stdout = capsys.readouterr().out
+    assert summary["passed_cases"] == 2
+    assert summary["total_llm_requests"] == 3
+    assert len(fake_llm.calls) == 3
+    assert all(call.response_model_name == "AnalysisPlan" for call in fake_llm.calls)
+    assert "[R1] PASS" in stdout and "requests=1, attempts=1, repairs=0" in stdout
+    assert "[R2] PASS" in stdout and "requests=2, attempts=2, repairs=1" in stdout
+    assert "LLM requests used: 3 (repairs: 1, retries: 0)" in stdout
