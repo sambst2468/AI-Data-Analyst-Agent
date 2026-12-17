@@ -85,6 +85,7 @@ def _build_provider(settings: Settings) -> LLMProvider:
         return GeminiProvider(
             api_key=settings.llm_api_key,
             model_name=settings.llm_model,
+            thinking_level=settings.llm_thinking_level,
         )
     if provider_name in {"openai_compat", "openai"}:
         return OpenAICompatProvider(

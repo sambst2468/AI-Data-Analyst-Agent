@@ -250,6 +250,69 @@ def test_gemini_provider_with_mocked_client(monkeypatch: pytest.MonkeyPatch) -> 
         no_model.generate_text(system_prompt="sys", user_prompt="usr", timeout_s=5)
 
 
+def test_gemini_thinking_config_for_model_families(monkeypatch: pytest.MonkeyPatch) -> None:
+    from google.genai import types as genai_types
+
+    from app.llm import gemini as gemini_mod
+    from app.llm.gemini import build_thinking_config
+
+    cfg_3 = build_thinking_config("gemini-3-flash-preview", "low")
+    assert cfg_3 is not None
+    assert cfg_3.thinking_level == genai_types.ThinkingLevel.LOW
+    assert cfg_3.thinking_budget is None
+
+    cfg_3_min = build_thinking_config("gemini-3-pro", "off")
+    assert cfg_3_min is not None
+    assert cfg_3_min.thinking_level == genai_types.ThinkingLevel.MINIMAL
+
+    cfg_25_flash = build_thinking_config("gemini-2.5-flash", "low")
+    assert cfg_25_flash is not None
+    assert cfg_25_flash.thinking_budget == 256
+    assert cfg_25_flash.thinking_level is None
+
+    cfg_25_min = build_thinking_config("gemini-2.5-flash", "minimal")
+    assert cfg_25_min is not None
+    assert cfg_25_min.thinking_budget == 0
+
+    cfg_25_pro_off = build_thinking_config("gemini-2.5-pro", "off")
+    assert cfg_25_pro_off is not None
+    assert cfg_25_pro_off.thinking_budget == 128
+
+    assert build_thinking_config("gemini-2.0-flash", "low") is None
+    assert build_thinking_config("gemini-3-flash-preview", "default") is None
+
+    captured_configs: list[Any] = []
+
+    class _FakeResp:
+        text = AnalysisPlan(intent="summary").model_dump_json()
+        usage_metadata = None
+
+    class _CapturingModels:
+        def generate_content(self, **kwargs: Any) -> _FakeResp:
+            captured_configs.append(kwargs.get("config"))
+            return _FakeResp()
+
+    class _CapturingClient:
+        def __init__(self) -> None:
+            self.models = _CapturingModels()
+
+    monkeypatch.setattr(gemini_mod.genai, "Client", lambda **_kw: _CapturingClient())
+    provider = GeminiProvider(
+        api_key="fake-key",
+        model_name="gemini-3-flash-preview",
+        thinking_level="low",
+        base_delay_s=0.0,
+    )
+    provider.generate_structured(
+        system_prompt="sys",
+        user_prompt="usr",
+        response_model=AnalysisPlan,
+        timeout_s=5,
+    )
+    assert len(captured_configs) == 1
+    assert captured_configs[0].thinking_config.thinking_level == genai_types.ThinkingLevel.LOW
+
+
 def test_openai_compat_provider_with_mocked_httpx(monkeypatch: pytest.MonkeyPatch) -> None:
     from app.llm import openai_compat as compat_mod
 

@@ -1,3 +1,4 @@
+import re
 import time
 from collections.abc import Callable
 from typing import TypeVar
@@ -19,6 +20,58 @@ from app.llm.base import (
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
+_GEMINI_LEVEL_MODEL_RE = re.compile(r"gemini-(?:[3-9]|\d{2,})(?:\.\d+)?\b")
+_BUDGET_BY_LEVEL: dict[str, int] = {
+    "minimal": 128,
+    "low": 256,
+    "medium": 1024,
+    "high": 4096,
+    "auto": -1,
+    "dynamic": -1,
+    "off": 0,
+    "none": 0,
+}
+
+
+def build_thinking_config(
+    model_name: str,
+    thinking_level: str,
+) -> genai_types.ThinkingConfig | None:
+    """Build a model-appropriate Gemini ThinkingConfig from LLM_THINKING_LEVEL."""
+    normalized_level = (thinking_level or "low").strip().lower()
+    if normalized_level == "default":
+        return None
+
+    normalized_model = model_name.strip().lower().removeprefix("models/")
+    if _GEMINI_LEVEL_MODEL_RE.search(normalized_model):
+        if normalized_level in {"auto", "dynamic"}:
+            return None
+        level_map: dict[str, genai_types.ThinkingLevel] = {
+            "off": genai_types.ThinkingLevel.MINIMAL,
+            "none": genai_types.ThinkingLevel.MINIMAL,
+            "minimal": genai_types.ThinkingLevel.MINIMAL,
+            "low": genai_types.ThinkingLevel.LOW,
+            "medium": genai_types.ThinkingLevel.MEDIUM,
+            "high": genai_types.ThinkingLevel.HIGH,
+            "xhigh": genai_types.ThinkingLevel.XHIGH,
+        }
+        chosen = level_map.get(normalized_level, genai_types.ThinkingLevel.LOW)
+        return genai_types.ThinkingConfig(thinking_level=chosen)
+
+    if "gemini-2.5" in normalized_model:
+        budget = _BUDGET_BY_LEVEL.get(normalized_level, 256)
+        if (
+            normalized_level == "minimal"
+            and "flash" in normalized_model
+            and "pro" not in normalized_model
+        ):
+            budget = 0
+        if budget == 0 and "pro" in normalized_model:
+            budget = 128
+        return genai_types.ThinkingConfig(thinking_budget=budget)
+
+    return None
+
 
 class GeminiProvider:
     """Gemini LLM adapter backed by the official google-genai SDK."""
@@ -30,6 +83,7 @@ class GeminiProvider:
         *,
         api_key: str,
         model_name: str,
+        thinking_level: str = "low",
         max_retries: int = 2,
         base_delay_s: float = 0.5,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -37,6 +91,7 @@ class GeminiProvider:
     ) -> None:
         self._api_key = api_key
         self.model_name = model_name.strip()
+        self._thinking_level = thinking_level
         self._max_retries = max_retries
         self._base_delay_s = base_delay_s
         self._sleep_fn = sleep_fn
@@ -112,11 +167,13 @@ class GeminiProvider:
         timeout_s: int,
     ) -> tuple[TModel, LLMUsage]:
         """Generate structured JSON validated by both Gemini schema mode and Pydantic."""
+        thinking_config = build_thinking_config(self.model_name, self._thinking_level)
         config = genai_types.GenerateContentConfig(
             system_instruction=system_prompt,
             response_mime_type="application/json",
             response_schema=response_model,
             temperature=0.1,
+            thinking_config=thinking_config,
         )
         response = self._call_gemini(contents=user_prompt, config=config, timeout_s=timeout_s)
         usage = self._extract_usage(response)

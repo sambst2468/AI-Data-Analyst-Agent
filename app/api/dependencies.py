@@ -93,7 +93,11 @@ def get_llm_provider(
             )
         return build_demo_fake_llm()
     if provider_name == "gemini":
-        return GeminiProvider(api_key=settings.llm_api_key, model_name=settings.llm_model)
+        return GeminiProvider(
+            api_key=settings.llm_api_key,
+            model_name=settings.llm_model,
+            thinking_level=settings.llm_thinking_level,
+        )
     if provider_name in {"openai_compat", "openai"}:
         return OpenAICompatProvider(
             api_key=settings.llm_api_key,

@@ -25,6 +25,7 @@ def test_settings_defaults() -> None:
     assert settings.send_sample_values is True
     assert settings.retention_hours == 24
     assert settings.test_mode is False
+    assert settings.llm_thinking_level == "low"
 
 
 def test_fake_provider_refused_without_explicit_test_mode() -> None:

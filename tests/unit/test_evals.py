@@ -4,6 +4,8 @@ import pytest
 import yaml
 
 from app.agent.prompts import PLANNER_PROMPT_VERSION
+from app.errors import UpstreamLLMError
+from app.llm.base import RetryableProviderError
 from app.llm.fake import FakeLLM
 from app.schemas.plan import AnalysisPlan
 from evals.run_evals import (
@@ -299,4 +301,121 @@ def test_eval_uses_one_request_per_case_plus_repairs(
     assert all(call.response_model_name == "AnalysisPlan" for call in fake_llm.calls)
     assert "[R1] PASS" in stdout and "requests=1, attempts=1, repairs=0" in stdout
     assert "[R2] PASS" in stdout and "requests=2, attempts=2, repairs=1" in stdout
+    assert "llm_calls=[" in stdout
+    assert "median=" in stdout and "p95=" in stdout
     assert "LLM requests used: 3 (repairs: 1, retries: 0)" in stdout
+
+
+def test_eval_provider_errors_excluded_retried_by_resume_and_circuit_breaker(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    golden_file = tmp_path / "golden_errors.yaml"
+    golden_file.write_text(
+        yaml.safe_dump(
+            {
+                "cases": [
+                    {
+                        "id": "T1",
+                        "dataset": "hr.csv",
+                        "category": "count",
+                        "question": "Headcount in Support?",
+                        "expected_rows": [[50]],
+                    },
+                    {
+                        "id": "T2",
+                        "dataset": "hr.csv",
+                        "category": "average",
+                        "question": "Average salary?",
+                        "expected_rows": [[66085.0]],
+                    },
+                    {
+                        "id": "T3",
+                        "dataset": "hr.csv",
+                        "category": "count",
+                        "question": "Total leavers?",
+                        "expected_rows": [[34]],
+                    },
+                    {
+                        "id": "T4",
+                        "dataset": "hr.csv",
+                        "category": "median",
+                        "question": "Median salary?",
+                        "expected_rows": [[60000.0]],
+                    },
+                ]
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    out_file = tmp_path / "err_results.yaml"
+
+    plan_t1 = AnalysisPlan(
+        intent="query",
+        engine="sql",
+        code="SELECT COUNT(*) AS n FROM data WHERE department = 'Support'",
+    )
+    plan_t2 = AnalysisPlan(
+        intent="query",
+        engine="sql",
+        code="SELECT AVG(salary) AS avg_salary FROM data",
+    )
+    plan_t3 = AnalysisPlan(
+        intent="query",
+        engine="sql",
+        code="SELECT COUNT(*) AS n FROM data WHERE attrition = 'Yes'",
+    )
+    plan_t4 = AnalysisPlan(
+        intent="query",
+        engine="sql",
+        code="SELECT MEDIAN(salary) AS med_salary FROM data",
+    )
+
+    failing_llm = FakeLLM(
+        model_name="fake-eval-model",
+        max_retries=2,
+        structured_responses=[
+            plan_t1,
+            RetryableProviderError(504, "Deadline expired"),
+            RetryableProviderError(504, "Deadline expired"),
+            RetryableProviderError(504, "Deadline expired"),
+            UpstreamLLMError("Rate limited", code="LLM_FAILURE"),
+        ],
+    )
+    summary_first, _ = run_eval_suite(
+        llm_provider=failing_llm,
+        golden_path=golden_file,
+        output_path=out_file,
+    )
+    stdout_first = capsys.readouterr().out
+    assert summary_first["total_cases"] == 3
+    assert summary_first["scored_cases"] == 1
+    assert summary_first["passed_cases"] == 1
+    assert summary_first["error_cases"] == 2
+    assert summary_first["accuracy_pct"] == 100.0
+    assert summary_first["stopped_early"] is True
+    assert "1/1 passed (100.0%), 2 errors (not scored)" in stdout_first
+    assert "Stopping batch early after 2 consecutive provider errors" in stdout_first
+
+    resumed_llm = FakeLLM(
+        model_name="fake-eval-model",
+        structured_responses=[plan_t2, plan_t3, plan_t4],
+    )
+    summary_second, _ = run_eval_suite(
+        llm_provider=resumed_llm,
+        golden_path=golden_file,
+        output_path=out_file,
+        resume=True,
+    )
+    stdout_second = capsys.readouterr().out
+    assert len(resumed_llm.calls) == 3
+    assert summary_second["total_cases"] == 4
+    assert summary_second["scored_cases"] == 4
+    assert summary_second["passed_cases"] == 4
+    assert summary_second["error_cases"] == 0
+    assert summary_second["accuracy_pct"] == 100.0
+    assert summary_second["stopped_early"] is False
+    assert "median_latency_ms" in summary_second
+    assert "p95_latency_ms" in summary_second
+    assert "4/4 passed (100.0%), 0 errors (not scored)" in stdout_second

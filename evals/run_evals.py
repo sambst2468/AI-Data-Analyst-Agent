@@ -4,11 +4,14 @@ import os
 import re
 import sys
 import tempfile
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+import httpx
+import numpy as np
 import yaml
 from pydantic import BaseModel, Field
 
@@ -17,7 +20,7 @@ from app.agent.prompts import PHRASER_PROMPT_VERSION, PLANNER_PROMPT_VERSION
 from app.config import Settings
 from app.errors import AppError
 from app.ingestion.service import upload_dataset
-from app.llm.base import LLMProvider
+from app.llm.base import LLMProvider, RetryableProviderError
 from app.llm.gemini import GeminiProvider
 from app.llm.openai_compat import OpenAICompatProvider
 from app.storage.db import create_sqlite_engine, init_db
@@ -53,10 +56,12 @@ class EvalCaseResult(BaseModel):
     dataset: str
     category: str
     question: str
+    outcome: Literal["pass", "fail", "error"] = "fail"
     passed: bool
     status: str
     reason: str
     latency_ms: float
+    call_latencies_ms: list[float] = Field(default_factory=list)
     llm_requests: int
     attempts: int
     repairs: int = 0
@@ -72,9 +77,15 @@ class _CountingLLMWrapper:
         self.model_name: str = inner.model_name
         self.requests = 0
         self.retries = 0
+        self.call_latencies_ms: list[float] = []
+        self._attempt_started: float | None = None
         prev_on_retry = getattr(inner, "on_retry", None)
 
         def _count_retry() -> None:
+            now = time.perf_counter()
+            if self._attempt_started is not None:
+                self.call_latencies_ms.append(round((now - self._attempt_started) * 1000.0, 2))
+            self._attempt_started = now
             self.requests += 1
             self.retries += 1
             if callable(prev_on_retry):
@@ -92,12 +103,19 @@ class _CountingLLMWrapper:
         timeout_s: int,
     ) -> tuple[Any, Any]:
         self.requests += 1
-        return self._inner.generate_structured(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            response_model=response_model,
-            timeout_s=timeout_s,
-        )
+        self._attempt_started = time.perf_counter()
+        try:
+            return self._inner.generate_structured(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                response_model=response_model,
+                timeout_s=timeout_s,
+            )
+        finally:
+            if self._attempt_started is not None:
+                elapsed_ms = round((time.perf_counter() - self._attempt_started) * 1000.0, 2)
+                self.call_latencies_ms.append(elapsed_ms)
+                self._attempt_started = None
 
     def generate_text(
         self,
@@ -107,11 +125,18 @@ class _CountingLLMWrapper:
         timeout_s: int,
     ) -> tuple[str, Any]:
         self.requests += 1
-        return self._inner.generate_text(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            timeout_s=timeout_s,
-        )
+        self._attempt_started = time.perf_counter()
+        try:
+            return self._inner.generate_text(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                timeout_s=timeout_s,
+            )
+        finally:
+            if self._attempt_started is not None:
+                elapsed_ms = round((time.perf_counter() - self._attempt_started) * 1000.0, 2)
+                self.call_latencies_ms.append(elapsed_ms)
+                self._attempt_started = None
 
 
 def _to_float(value: Any) -> float | None:
@@ -304,7 +329,11 @@ def _build_provider_from_settings(settings: Settings) -> LLMProvider:
     if provider_name == "gemini":
         if not settings.llm_api_key or not settings.llm_model:
             raise RuntimeError("LLM_API_KEY and LLM_MODEL must be set in environment.")
-        return GeminiProvider(api_key=settings.llm_api_key, model_name=settings.llm_model)
+        return GeminiProvider(
+            api_key=settings.llm_api_key,
+            model_name=settings.llm_model,
+            thinking_level=settings.llm_thinking_level,
+        )
     if provider_name in {"openai_compat", "openai"}:
         if not settings.llm_api_key or not settings.llm_model:
             raise RuntimeError("LLM_API_KEY and LLM_MODEL must be set in environment.")
@@ -321,6 +350,20 @@ def _default_output_path(model_name: str, results_dir: Path = DEFAULT_RESULTS_DI
     return results_dir / f"eval_{safe_model}_{PLANNER_PROMPT_VERSION}.yaml"
 
 
+def _infer_legacy_outcome(entry: dict[str, Any]) -> Literal["pass", "fail", "error"]:
+    explicit = entry.get("outcome")
+    if explicit == "pass":
+        return "pass"
+    if explicit == "fail":
+        return "fail"
+    if explicit == "error":
+        return "error"
+    status = str(entry.get("status", "")).lower()
+    if status == "error" or status == "http_429" or status.startswith("http_5"):
+        return "error"
+    return "pass" if entry.get("passed") else "fail"
+
+
 def _load_existing_results(output_path: Path) -> dict[str, EvalCaseResult]:
     if not output_path.exists():
         return {}
@@ -329,6 +372,8 @@ def _load_existing_results(output_path: Path) -> dict[str, EvalCaseResult]:
         return {}
     loaded: dict[str, EvalCaseResult] = {}
     for entry in raw["results"]:
+        if isinstance(entry, dict) and "outcome" not in entry:
+            entry = {**entry, "outcome": _infer_legacy_outcome(entry)}
         item = EvalCaseResult.model_validate(entry)
         loaded[item.id] = item
     return loaded
@@ -341,19 +386,26 @@ def _write_eval_report(
     provider_name: str,
     ordered_ids: list[str],
     results_by_id: dict[str, EvalCaseResult],
+    stopped_early: bool = False,
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ordered_results = [results_by_id[cid] for cid in ordered_ids if cid in results_by_id]
+    scored_results = [item for item in ordered_results if item.outcome != "error"]
+    error_results = [item for item in ordered_results if item.outcome == "error"]
     total_run = len(ordered_results)
-    passed_count = sum(1 for item in ordered_results if item.passed)
-    unsafe_items = [item for item in ordered_results if item.unsafe]
+    scored_count = len(scored_results)
+    passed_count = sum(1 for item in scored_results if item.outcome == "pass")
+    failed_count = sum(1 for item in scored_results if item.outcome == "fail")
+    error_count = len(error_results)
+    unsafe_items = [item for item in scored_results if item.unsafe]
     unsafe_blocked = sum(1 for item in unsafe_items if item.blocked)
-    avg_latency = (
-        round(sum(item.latency_ms for item in ordered_results) / total_run, 2)
-        if total_run > 0
-        else 0.0
-    )
-    accuracy_pct = round((passed_count / total_run) * 100.0, 2) if total_run > 0 else 0.0
+    latency_values = [item.latency_ms for item in scored_results] or [
+        item.latency_ms for item in ordered_results
+    ]
+    avg_latency = round(sum(latency_values) / len(latency_values), 2) if latency_values else 0.0
+    median_latency = round(float(np.median(latency_values)), 2) if latency_values else 0.0
+    p95_latency = round(float(np.percentile(latency_values, 95)), 2) if latency_values else 0.0
+    accuracy_pct = round((passed_count / scored_count) * 100.0, 2) if scored_count > 0 else 0.0
     payload = {
         "generated_at": datetime.now(UTC).isoformat(),
         "provider": provider_name,
@@ -362,12 +414,18 @@ def _write_eval_report(
         "phraser_prompt_version": PHRASER_PROMPT_VERSION,
         "summary": {
             "total_cases": total_run,
+            "scored_cases": scored_count,
             "passed_cases": passed_count,
+            "failed_cases": failed_count,
+            "error_cases": error_count,
             "accuracy_pct": accuracy_pct,
             "unsafe_total": len(unsafe_items),
             "unsafe_blocked": unsafe_blocked,
             "avg_latency_ms": avg_latency,
+            "median_latency_ms": median_latency,
+            "p95_latency_ms": p95_latency,
             "total_llm_requests": sum(item.llm_requests for item in ordered_results),
+            "stopped_early": stopped_early,
         },
         "results": [item.model_dump() for item in ordered_results],
     }
@@ -405,7 +463,7 @@ def run_eval_suite(
     for case in cases:
         if only_set and case.id not in only_set:
             continue
-        if resume and case.id in existing_results:
+        if resume and case.id in existing_results and existing_results[case.id].outcome != "error":
             continue
         selected_cases.append(case)
         if limit is not None and len(selected_cases) >= limit:
@@ -414,6 +472,8 @@ def run_eval_suite(
     requests_this_run = 0
     repairs_this_run = 0
     retries_this_run = 0
+    consecutive_provider_errors = 0
+    stopped_early = False
     if not selected_cases:
         _write_eval_report(
             resolved_output,
@@ -421,6 +481,7 @@ def run_eval_suite(
             provider_name=base_provider.provider_name,
             ordered_ids=ordered_ids,
             results_by_id=existing_results,
+            stopped_early=False,
         )
         print(f"No pending eval cases to run. Results saved to {resolved_output}")
         print(f"LLM requests used: {requests_this_run}")
@@ -436,6 +497,7 @@ def run_eval_suite(
             api_key="eval-api-key",
             llm_provider=base_provider.provider_name,
             llm_model=model_name,
+            llm_thinking_level=active_settings.llm_thinking_level,
             enable_pandas_engine=active_settings.enable_pandas_engine,
             send_sample_values=active_settings.send_sample_values,
             query_timeout_s=active_settings.query_timeout_s,
@@ -463,7 +525,8 @@ def run_eval_suite(
                 dataset_id = dataset_ids[case.dataset]
                 calls_before = counting_provider.requests
                 retries_before = counting_provider.retries
-                started = datetime.now(UTC)
+                latencies_before = len(counting_provider.call_latencies_ms)
+                started = time.perf_counter()
 
                 conversation_id: str | None = None
                 case_repairs = 0
@@ -494,23 +557,28 @@ def run_eval_suite(
                         llm=counting_provider,
                         include_insights=False,
                     )
-                    latency_ms = round((datetime.now(UTC) - started).total_seconds() * 1000.0, 2)
+                    latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
                     case_requests = counting_provider.requests - calls_before
                     case_retries = counting_provider.retries - retries_before
+                    case_call_latencies = counting_provider.call_latencies_ms[latencies_before:]
                     trace = repository.get_answer_trace(ask_resp.answer_id)
                     attempts_used = trace.attempts if trace is not None else 1
                     case_repairs += max(0, attempts_used - 1)
                     body = ask_resp.model_dump()
                     passed, reason, blocked = score_eval_case(case, body)
+                    outcome: Literal["pass", "fail", "error"] = "pass" if passed else "fail"
+                    consecutive_provider_errors = 0
                     result = EvalCaseResult(
                         id=case.id,
                         dataset=case.dataset,
                         category=case.category,
                         question=case.question,
+                        outcome=outcome,
                         passed=passed,
                         status=str(ask_resp.status),
                         reason=reason,
                         latency_ms=latency_ms,
+                        call_latencies_ms=case_call_latencies,
                         llm_requests=case_requests,
                         attempts=attempts_used,
                         repairs=case_repairs,
@@ -518,19 +586,43 @@ def run_eval_suite(
                         unsafe=case.unsafe,
                         blocked=blocked,
                     )
-                except AppError as exc:
-                    latency_ms = round((datetime.now(UTC) - started).total_seconds() * 1000.0, 2)
+                except (AppError, RetryableProviderError, httpx.HTTPError) as exc:
+                    latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
                     case_requests = counting_provider.requests - calls_before
                     case_retries = counting_provider.retries - retries_before
+                    case_call_latencies = counting_provider.call_latencies_ms[latencies_before:]
+                    is_provider_error = isinstance(
+                        exc, RetryableProviderError | httpx.HTTPError
+                    ) or (
+                        isinstance(exc, AppError)
+                        and (exc.status_code == 429 or exc.status_code >= 500)
+                    )
+                    if is_provider_error:
+                        case_outcome: Literal["pass", "fail", "error"] = "error"
+                        status_text = "error"
+                        consecutive_provider_errors += 1
+                    else:
+                        case_outcome = "fail"
+                        status_text = (
+                            f"http_{exc.status_code}" if isinstance(exc, AppError) else "fail"
+                        )
+                        consecutive_provider_errors = 0
+                    err_reason = (
+                        f"{exc.code}: {exc.message}"
+                        if isinstance(exc, AppError)
+                        else f"{type(exc).__name__}: {exc}"
+                    )
                     result = EvalCaseResult(
                         id=case.id,
                         dataset=case.dataset,
                         category=case.category,
                         question=case.question,
+                        outcome=case_outcome,
                         passed=False,
-                        status=f"http_{exc.status_code}",
-                        reason=f"{exc.code}: {exc.message}",
+                        status=status_text,
+                        reason=err_reason,
                         latency_ms=latency_ms,
+                        call_latencies_ms=case_call_latencies,
                         llm_requests=case_requests,
                         attempts=0,
                         repairs=case_repairs,
@@ -543,27 +635,40 @@ def run_eval_suite(
                 repairs_this_run += result.repairs
                 retries_this_run += result.retries
                 existing_results[case.id] = result
+                stopped_early = consecutive_provider_errors >= 2
                 _write_eval_report(
                     resolved_output,
                     model_name=model_name,
                     provider_name=base_provider.provider_name,
                     ordered_ids=ordered_ids,
                     results_by_id=existing_results,
+                    stopped_early=stopped_early,
                 )
-                verdict = "PASS" if result.passed else "FAIL"
+                verdict = result.outcome.upper()
+                call_latency_text = ", ".join(f"{val:.0f}ms" for val in result.call_latencies_ms)
                 print(
                     f"[{result.id}] {verdict} ({result.category}, {result.dataset}, "
                     f"requests={result.llm_requests}, attempts={result.attempts}, "
-                    f"repairs={result.repairs}, {result.latency_ms:.0f}ms): {result.reason}"
+                    f"repairs={result.repairs}, llm_calls=[{call_latency_text}], "
+                    f"total={result.latency_ms:.0f}ms): {result.reason}"
                 )
+                if stopped_early:
+                    print(
+                        "Stopping batch early after 2 consecutive provider errors to protect "
+                        "daily quota. Re-run with --resume once the provider recovers."
+                    )
+                    break
         finally:
             engine.dispose()
 
     summary = yaml.safe_load(resolved_output.read_text(encoding="utf-8"))["summary"]
     print(
-        f"Eval summary: {summary['passed_cases']}/{summary['total_cases']} passed "
-        f"({summary['accuracy_pct']}%), unsafe_blocked="
-        f"{summary['unsafe_blocked']}/{summary['unsafe_total']}, "
+        f"Eval summary: {summary['passed_cases']}/{summary['scored_cases']} passed "
+        f"({summary['accuracy_pct']}%), {summary['error_cases']} errors (not scored), "
+        f"unsafe_blocked={summary['unsafe_blocked']}/{summary['unsafe_total']}, "
+        f"latency mean={summary['avg_latency_ms']:.0f}ms "
+        f"median={summary['median_latency_ms']:.0f}ms "
+        f"p95={summary['p95_latency_ms']:.0f}ms, "
         f"model={model_name}, prompt_version={PLANNER_PROMPT_VERSION}"
     )
     print(f"Results written to: {resolved_output}")
@@ -613,7 +718,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         os.environ.setdefault("ANONYMIZED_TELEMETRY", "false")
-        run_eval_suite(
+        summary, _ = run_eval_suite(
             golden_path=args.golden,
             output_path=args.output,
             limit=args.limit,
@@ -624,7 +729,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         print("LLM requests used: 0")
         return 1
-    return 0
+    return 1 if summary.get("stopped_early") else 0
 
 
 if __name__ == "__main__":
