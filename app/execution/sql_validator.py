@@ -36,7 +36,15 @@ _FORBIDDEN_AST_TYPES = (
     exp.Use,
 )
 
-_ALLOWED_SQL_NODE_NAMES = frozenset(
+_ALLOWED_OPERATOR_AND_CLAUSE_FUNC_NODES = (
+    exp.Connector,
+    exp.Case,
+    exp.Cast,
+    exp.TryCast,
+    exp.Exists,
+)
+
+_ALLOWED_SQL_FUNCTIONS = frozenset(
     {
         "abs",
         "age",
@@ -47,8 +55,6 @@ _ALLOWED_SQL_NODE_NAMES = frozenset(
         "arg_min",
         "array_agg",
         "avg",
-        "case",
-        "cast",
         "ceil",
         "ceiling",
         "char_length",
@@ -155,7 +161,6 @@ _ALLOWED_SQL_NODE_NAMES = frozenset(
         "to_timestamp",
         "trim",
         "trunc",
-        "try_cast",
         "typeof",
         "upper",
         "var_pop",
@@ -163,31 +168,6 @@ _ALLOWED_SQL_NODE_NAMES = frozenset(
         "variance",
         "week",
         "year",
-    }
-)
-
-_ALLOWED_ANONYMOUS_FUNCTIONS = frozenset(
-    {
-        "arg_max",
-        "arg_min",
-        "contains",
-        "date_trunc",
-        "dayofweek",
-        "dayofyear",
-        "ends_with",
-        "epoch",
-        "isfinite",
-        "isinf",
-        "isnan",
-        "max_by",
-        "mean",
-        "min_by",
-        "quantile_cont",
-        "quantile_disc",
-        "starts_with",
-        "strftime",
-        "strptime",
-        "typeof",
     }
 )
 
@@ -226,6 +206,13 @@ def _validate_ast_nodes(root: exp.Expression, allowed_columns: set[str] | None) 
         cte_names.add(cte_name.lower())
 
     allowed_tables = {"data"} | cte_names
+    table_aliases: set[str] = set()
+    for table in root.find_all(exp.Table):
+        if table.alias:
+            table_aliases.add(table.alias.lower())
+    for subquery in root.find_all(exp.Subquery):
+        if subquery.alias:
+            table_aliases.add(subquery.alias.lower())
 
     for node in root.walk():
         if isinstance(node, _FORBIDDEN_AST_TYPES):
@@ -258,17 +245,19 @@ def _validate_ast_nodes(root: exp.Expression, allowed_columns: set[str] | None) 
                     code="SQL_FORBIDDEN_TABLE",
                 )
 
-        if isinstance(node, exp.Func):
+        if isinstance(node, exp.Func) and not isinstance(
+            node, _ALLOWED_OPERATOR_AND_CLAUSE_FUNC_NODES
+        ):
             if isinstance(node, exp.Anonymous):
                 anon_name = node.name.lower()
-                if not node.name.isascii() or anon_name not in _ALLOWED_ANONYMOUS_FUNCTIONS:
+                if not node.name.isascii() or anon_name not in _ALLOWED_SQL_FUNCTIONS:
                     raise CodeValidationError(
                         f"Disallowed SQL function '{node.name}'.",
                         code="SQL_FORBIDDEN_FUNCTION",
                     )
             else:
                 sql_name = node.sql_name().lower()
-                if sql_name not in _ALLOWED_SQL_NODE_NAMES:
+                if sql_name not in _ALLOWED_SQL_FUNCTIONS:
                     raise CodeValidationError(
                         f"Disallowed SQL function '{node.sql_name()}'.",
                         code="SQL_FORBIDDEN_FUNCTION",
@@ -277,9 +266,10 @@ def _validate_ast_nodes(root: exp.Expression, allowed_columns: set[str] | None) 
     if allowed_columns is not None:
         normalized_cols = {col.lower() for col in allowed_columns}
         alias_names = {alias.alias.lower() for alias in root.find_all(exp.Alias) if alias.alias}
-        known_names = normalized_cols | cte_names | alias_names | {"data"}
+        known_qualifiers = allowed_tables | table_aliases
+        known_names = normalized_cols | known_qualifiers | alias_names
         for column in root.find_all(exp.Column):
-            if column.table and column.table.lower() not in allowed_tables:
+            if column.table and column.table.lower() not in known_qualifiers:
                 raise CodeValidationError(
                     f"Unknown table qualifier '{column.table}'.",
                     code="SQL_FORBIDDEN_TABLE",

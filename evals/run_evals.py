@@ -2,6 +2,7 @@ import argparse
 import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -396,6 +397,20 @@ def _load_existing_results(output_path: Path) -> dict[str, EvalCaseResult]:
     return loaded
 
 
+def _current_git_commit() -> str:
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return "unknown"
+    sha = completed.stdout.strip()
+    return sha if completed.returncode == 0 and sha else "unknown"
+
+
 def _write_eval_report(
     output_path: Path,
     *,
@@ -425,6 +440,7 @@ def _write_eval_report(
     accuracy_pct = round((passed_count / scored_count) * 100.0, 2) if scored_count > 0 else 0.0
     payload = {
         "generated_at": datetime.now(UTC).isoformat(),
+        "git_commit": _current_git_commit(),
         "provider": provider_name,
         "model": model_name,
         "planner_prompt_version": PLANNER_PROMPT_VERSION,

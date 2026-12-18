@@ -240,7 +240,11 @@ def test_gemini_provider_with_mocked_client(monkeypatch: pytest.MonkeyPatch) -> 
             timeout_s=5,
         )
 
-    timeout_outcomes: list[Any] = [TimeoutError("timed out")]
+    timeout_outcomes: list[Any] = [
+        TimeoutError("timed out"),
+        TimeoutError("timed out"),
+        TimeoutError("timed out"),
+    ]
     monkeypatch.setattr(gemini_mod.genai, "Client", lambda **_kw: _FakeClient(timeout_outcomes))
     with pytest.raises(GatewayTimeoutError):
         provider.generate_text(system_prompt="sys", user_prompt="usr", timeout_s=5)
@@ -376,3 +380,98 @@ def test_openai_compat_provider_with_mocked_httpx(monkeypatch: pytest.MonkeyPatc
 
     settings = Settings(_env_file=None, llm_provider="unknown")
     assert settings.llm_provider == "unknown"
+
+
+def test_gemini_hard_deadline_and_disables_sdk_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    from app.llm import gemini as gemini_mod
+
+    captured_http_options: list[Any] = []
+    release_slow_calls = threading.Event()
+    calls_made = 0
+
+    class _FakeUsage:
+        prompt_token_count = 3
+        candidates_token_count = 2
+        total_token_count = 5
+
+    class _FakeResponse:
+        def __init__(self, text: str) -> None:
+            self.text = text
+            self.usage_metadata = _FakeUsage()
+
+    class _SlowThenOkModels:
+        def generate_content(self, **_kwargs: Any) -> _FakeResponse:
+            nonlocal calls_made
+            calls_made += 1
+            if calls_made == 1:
+                release_slow_calls.wait(timeout=0.6)
+            return _FakeResponse("Recovered after deadline")
+
+    class _AlwaysSlowModels:
+        def generate_content(self, **_kwargs: Any) -> _FakeResponse:
+            release_slow_calls.wait(timeout=0.6)
+            return _FakeResponse("Too late")
+
+    class _ClientWrapper:
+        def __init__(self, models_obj: Any) -> None:
+            self.models = models_obj
+
+    def _build_recovering_client(**kwargs: Any) -> _ClientWrapper:
+        captured_http_options.append(kwargs.get("http_options"))
+        return _ClientWrapper(_SlowThenOkModels())
+
+    monkeypatch.setattr(gemini_mod.genai, "Client", _build_recovering_client)
+    retries_seen: list[int] = []
+    provider = GeminiProvider(
+        api_key="fake-key",
+        model_name="gemini-2.5-flash-lite",
+        max_retries=2,
+        base_delay_s=0.0,
+        on_retry=lambda: retries_seen.append(1),
+    )
+
+    try:
+        started = time.perf_counter()
+        text, _ = provider.generate_text(
+            system_prompt="sys",
+            user_prompt="usr",
+            timeout_s=0.05,
+        )
+        elapsed_retry_ok = time.perf_counter() - started
+        assert text == "Recovered after deadline"
+        assert calls_made == 2
+        assert len(retries_seen) == 1
+        assert elapsed_retry_ok < 0.35
+
+        http_opt = captured_http_options[0]
+        assert http_opt is not None
+        assert http_opt.timeout == 50
+        assert http_opt.retry_options is not None
+        assert http_opt.retry_options.attempts == 1
+
+        monkeypatch.setattr(
+            gemini_mod.genai,
+            "Client",
+            lambda **_kw: _ClientWrapper(_AlwaysSlowModels()),
+        )
+        failing_provider = GeminiProvider(
+            api_key="fake-key",
+            model_name="gemini-2.5-flash-lite",
+            max_retries=1,
+            base_delay_s=0.0,
+        )
+        started_fail = time.perf_counter()
+        with pytest.raises(GatewayTimeoutError) as timeout_exc:
+            failing_provider.generate_text(
+                system_prompt="sys",
+                user_prompt="usr",
+                timeout_s=0.05,
+            )
+        elapsed_fail = time.perf_counter() - started_fail
+        assert timeout_exc.value.code == "LLM_TIMEOUT"
+        assert elapsed_fail < 0.35
+    finally:
+        release_slow_calls.set()

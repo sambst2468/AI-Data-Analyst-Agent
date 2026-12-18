@@ -18,12 +18,13 @@ class LLMUsage(BaseModel):
 
 
 class RetryableProviderError(Exception):
-    """Transient 429 or 5xx error eligible for exponential-backoff retry."""
+    """Transient 429, 5xx, or per-call timeout error eligible for exponential-backoff retry."""
 
-    def __init__(self, status_code: int, message: str) -> None:
+    def __init__(self, status_code: int, message: str, *, is_timeout: bool = False) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.message = message
+        self.is_timeout = is_timeout
 
 
 class InvalidLLMOutputError(ValueError):
@@ -87,6 +88,8 @@ def run_with_retries[TResult](
         except GatewayTimeoutError:
             raise
     assert last_error is not None
+    if last_error.is_timeout:
+        raise GatewayTimeoutError(last_error.message, code="LLM_TIMEOUT")
     raise UpstreamLLMError(
         f"LLM provider failed after retries (HTTP {last_error.status_code}): {last_error.message}",
         code="LLM_FAILURE",

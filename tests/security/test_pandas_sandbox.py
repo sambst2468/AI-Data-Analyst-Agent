@@ -238,3 +238,41 @@ def test_pandas_worker_clears_environment_variables(monkeypatch: pytest.MonkeyPa
     assert payload["ok"] is True
     assert payload["rows"] == [[2]]
     assert os.environ.get("TEST_SENSITIVE_TOKEN") == "must-not-leak"
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "result = df[(df['department'] == 'Engineering') & (df['attrition'] == 'Yes')].shape[0]",
+        "result = df[(df['department'] == 'Engineering') | (df['department'] == 'Sales')].shape[0]",
+        "result = df[~(df['attrition'] == 'Yes')].shape[0]",
+        "result = df[(df['department'] == 'Engineering') ^ (df['attrition'] == 'Yes')].shape[0]",
+        "result = df[df['salary'].between(40000, 80000)]['employee_id'].count()",
+        "result = df[df['department'].isin(['Engineering', 'Sales'])]['salary'].mean()",
+        "result = (df['salary'].mean() > 50000) and (df['attrition'] == 'Yes').any()",
+        "result = (df['salary'].mean() > 100000) or (df['salary'].max() > 200000)",
+        "result = not (df['salary'] < 0).any()",
+        "result = 40000 <= df['salary'].mean() <= 80000",
+        "result = df.loc[(df['department'] == 'Engineering') & (df['salary'] >= 50000), "
+        "['employee_id', 'salary']]",
+    ],
+)
+def test_pandas_safe_boolean_operators_and_masks_accepted(snippet: str) -> None:
+    validated = validate_pandas(snippet)
+    assert "result" in validated
+
+    sample_df = pd.DataFrame(
+        {
+            "employee_id": ["E1", "E2", "E3"],
+            "department": ["Engineering", "Sales", "Engineering"],
+            "attrition": ["Yes", "No", "No"],
+            "salary": [60000, 50000, 90000],
+        }
+    )
+    res = execute_pandas(
+        "result = int(df[(df['department'] == 'Engineering') "
+        "& (df['attrition'] == 'Yes')].shape[0])",
+        df=sample_df,
+        enabled=True,
+    )
+    assert res.rows == [[1]]

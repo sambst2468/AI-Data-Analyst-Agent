@@ -1,6 +1,8 @@
 import re
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import TypeVar
 
 import httpx
@@ -10,7 +12,7 @@ from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 from pydantic import BaseModel, ValidationError
 
-from app.errors import GatewayTimeoutError, UpstreamLLMError
+from app.errors import UpstreamLLMError
 from app.llm.base import (
     InvalidLLMOutputError,
     LLMUsage,
@@ -97,14 +99,18 @@ class GeminiProvider:
         self._sleep_fn = sleep_fn
         self.on_retry = on_retry
 
-    def _build_client(self, timeout_s: int) -> genai.Client:
+    def _build_client(self, timeout_s: float) -> genai.Client:
         if not self._api_key.strip():
             raise UpstreamLLMError("LLM_API_KEY is not configured.", code="LLM_NOT_CONFIGURED")
         if not self.model_name:
             raise UpstreamLLMError("LLM_MODEL is not configured.", code="LLM_NOT_CONFIGURED")
+        timeout_ms = max(1, int(round(timeout_s * 1000)))
         return genai.Client(
             api_key=self._api_key,
-            http_options=genai_types.HttpOptions(timeout=timeout_s * 1000),
+            http_options=genai_types.HttpOptions(
+                timeout=timeout_ms,
+                retry_options=genai_types.HttpRetryOptions(attempts=1),
+            ),
         )
 
     @staticmethod
@@ -123,32 +129,48 @@ class GeminiProvider:
         *,
         contents: str,
         config: genai_types.GenerateContentConfig,
-        timeout_s: int,
+        timeout_s: float,
     ) -> genai_types.GenerateContentResponse:
         client = self._build_client(timeout_s)
 
         def _invoke() -> genai_types.GenerateContentResponse:
+            executor = ThreadPoolExecutor(max_workers=1)
+            future = executor.submit(
+                client.models.generate_content,
+                model=self.model_name,
+                contents=contents,
+                config=config,
+            )
+            timed_out = False
             try:
-                return client.models.generate_content(
-                    model=self.model_name,
-                    contents=contents,
-                    config=config,
-                )
-            except (TimeoutError, httpx.TimeoutException, httpx2.TimeoutException) as exc:
-                raise GatewayTimeoutError(
+                return future.result(timeout=timeout_s)
+            except (
+                FutureTimeoutError,
+                TimeoutError,
+                httpx.TimeoutException,
+                httpx2.TimeoutException,
+            ) as exc:
+                timed_out = True
+                future.cancel()
+                raise RetryableProviderError(
+                    504,
                     f"LLM provider timed out after {timeout_s}s.",
-                    code="LLM_TIMEOUT",
+                    is_timeout=True,
                 ) from exc
             except genai_errors.APIError as exc:
                 status = int(exc.code or 502)
                 if status == 429 or status >= 500:
                     raise RetryableProviderError(
-                        status, str(exc.message or "Transient error")
+                        status,
+                        str(exc.message or "Transient error"),
+                        is_timeout=status == 504,
                     ) from exc
                 raise UpstreamLLMError(
                     f"LLM provider error ({status}): {exc.message}",
                     code="LLM_FAILURE",
                 ) from exc
+            finally:
+                executor.shutdown(wait=not timed_out, cancel_futures=timed_out)
 
         return run_with_retries(
             _invoke,
@@ -164,7 +186,7 @@ class GeminiProvider:
         system_prompt: str,
         user_prompt: str,
         response_model: type[TModel],
-        timeout_s: int,
+        timeout_s: float,
     ) -> tuple[TModel, LLMUsage]:
         """Generate structured JSON validated by both Gemini schema mode and Pydantic."""
         thinking_config = build_thinking_config(self.model_name, self._thinking_level)
@@ -189,7 +211,7 @@ class GeminiProvider:
         *,
         system_prompt: str,
         user_prompt: str,
-        timeout_s: int,
+        timeout_s: float,
     ) -> tuple[str, LLMUsage]:
         """Generate plain text from Gemini."""
         config = genai_types.GenerateContentConfig(

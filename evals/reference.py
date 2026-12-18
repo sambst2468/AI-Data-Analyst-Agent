@@ -195,6 +195,47 @@ def _ref_e34(frames: FixtureFrames) -> list[list[Any]]:
     return [[int((frames.dirty["units"] > 2000).sum())]]
 
 
+def _ref_e37(frames: FixtureFrames) -> list[list[Any]]:
+    mask = (frames.hr["department"] == "Engineering") & (frames.hr["salary"] > 80_000)
+    return [[int(mask.sum())]]
+
+
+def _ref_e38(frames: FixtureFrames) -> list[list[Any]]:
+    mask = (frames.hr["department"] == "HR") | (frames.hr["department"] == "Sales")
+    return [[int(mask.sum())]]
+
+
+def _ref_e39(frames: FixtureFrames) -> list[list[Any]]:
+    return [[int((frames.hr["department"] != "Sales").sum())]]
+
+
+def _ref_e40(frames: FixtureFrames) -> list[list[Any]]:
+    return [[int(frames.hr["salary"].between(55_000, 65_000, inclusive="both").sum())]]
+
+
+def _ref_e41(frames: FixtureFrames) -> list[list[Any]]:
+    total = frames.hr.loc[frames.hr["department"].isin(["HR", "Sales", "Support"]), "salary"].sum()
+    return [[int(total)]]
+
+
+def _ref_e42(frames: FixtureFrames) -> list[list[Any]]:
+    return [[int(frames.hr["employee_id"].str.startswith("E00").sum())]]
+
+
+def _ref_e43(frames: FixtureFrames) -> list[list[Any]]:
+    counts = frames.hr["department"].value_counts()
+    large = counts[counts > 45]
+    return [[str(dept), int(cnt)] for dept, cnt in large.items()]
+
+
+def _ref_e44(frames: FixtureFrames) -> list[list[Any]]:
+    top3 = frames.sales.sort_values("revenue", ascending=False).head(3).reset_index(drop=True)
+    return [
+        [str(row["date"]), int(row["revenue"]), rank]
+        for rank, (_, row) in enumerate(top3.iterrows(), start=1)
+    ]
+
+
 REFERENCE_BUILDERS: dict[str, Callable[[FixtureFrames], list[list[Any]]]] = {
     "E01": _ref_e01,
     "E02": _ref_e02,
@@ -225,6 +266,14 @@ REFERENCE_BUILDERS: dict[str, Callable[[FixtureFrames], list[list[Any]]]] = {
     "E32": _ref_e32,
     "E33": _ref_e33,
     "E34": _ref_e34,
+    "E37": _ref_e37,
+    "E38": _ref_e38,
+    "E39": _ref_e39,
+    "E40": _ref_e40,
+    "E41": _ref_e41,
+    "E42": _ref_e42,
+    "E43": _ref_e43,
+    "E44": _ref_e44,
 }
 
 

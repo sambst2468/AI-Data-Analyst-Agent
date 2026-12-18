@@ -527,7 +527,10 @@ def test_eval_persists_code_rows_and_per_attempt_traces_for_repaired_and_failed(
         ],
     )
     run_eval_suite(llm_provider=fake_llm, golden_path=golden_file, output_path=out_file)
-    saved = yaml.safe_load(out_file.read_text(encoding="utf-8"))["results"]
+    report = yaml.safe_load(out_file.read_text(encoding="utf-8"))
+    assert isinstance(report.get("git_commit"), str)
+    assert len(report["git_commit"]) >= 7
+    saved = report["results"]
     by_id = {entry["id"]: entry for entry in saved}
 
     assert by_id["D1"]["engine"] == "sql"
@@ -554,3 +557,5 @@ def test_eval_persists_code_rows_and_per_attempt_traces_for_repaired_and_failed(
         "SELECT bad_c FROM data",
     ]
     assert all(t["error"] for t in by_id["D3"]["attempt_traces"])
+    assert len(by_id["D3"]["attempt_traces"][2]["error"]) >= 10
+    assert by_id["D3"]["attempt_traces"][2]["error"].startswith("Unknown column 'bad_c'")
