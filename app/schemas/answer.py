@@ -45,6 +45,16 @@ class AnswerHistoryResponse(BaseModel):
     answers: list[AnswerHistoryItem] = Field(default_factory=list)
 
 
+class AttemptTrace(BaseModel):
+    """Telemetry for a single planning and execution attempt (no raw data)."""
+
+    attempt: int
+    intent: str | None = None
+    engine: Literal["sql", "pandas"] | None = None
+    code: str | None = None
+    error: str | None = None
+
+
 class AnswerTrace(BaseModel):
     """Execution and token telemetry trace stored alongside an answer (no raw data)."""
 
@@ -56,3 +66,4 @@ class AnswerTrace(BaseModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
+    attempt_traces: list[AttemptTrace] = Field(default_factory=list)

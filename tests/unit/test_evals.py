@@ -8,10 +8,12 @@ from app.errors import UpstreamLLMError
 from app.llm.base import RetryableProviderError
 from app.llm.fake import FakeLLM
 from app.schemas.plan import AnalysisPlan
+from evals.reference import compute_reference_rows
 from evals.run_evals import (
     DEFAULT_GOLDEN_PATH,
     EvalCase,
     load_golden_cases,
+    row_matches,
     run_eval_suite,
     score_eval_case,
 )
@@ -419,3 +421,136 @@ def test_eval_provider_errors_excluded_retried_by_resume_and_circuit_breaker(
     assert "median_latency_ms" in summary_second
     assert "p95_latency_ms" in summary_second
     assert "4/4 passed (100.0%), 0 errors (not scored)" in stdout_second
+
+
+def test_golden_expected_values_match_independent_pandas_reference() -> None:
+    cases = load_golden_cases(DEFAULT_GOLDEN_PATH)
+    reference_rows = compute_reference_rows()
+
+    for case in cases:
+        if not case.expected_rows:
+            continue
+        assert case.id in reference_rows, f"Missing reference builder for {case.id}"
+        actual_rows = reference_rows[case.id]
+        if case.ordered:
+            assert len(actual_rows) >= len(case.expected_rows)
+            for idx, exp_row in enumerate(case.expected_rows):
+                assert row_matches(
+                    actual_rows[idx],
+                    exp_row,
+                    rate_columns=case.rate_columns,
+                    tolerance=0.01,
+                ), f"{case.id} row {idx}: golden {exp_row} != pandas reference {actual_rows[idx]}"
+        else:
+            for exp_row in case.expected_rows:
+                assert any(
+                    row_matches(
+                        act_row,
+                        exp_row,
+                        rate_columns=case.rate_columns,
+                        tolerance=0.01,
+                    )
+                    for act_row in actual_rows
+                ), f"{case.id}: golden {exp_row} not matched in pandas reference {actual_rows}"
+
+
+def test_eval_persists_code_rows_and_per_attempt_traces_for_repaired_and_failed(
+    tmp_path: Path,
+) -> None:
+    golden_file = tmp_path / "golden_details.yaml"
+    golden_file.write_text(
+        yaml.safe_dump(
+            {
+                "cases": [
+                    {
+                        "id": "D1",
+                        "dataset": "hr.csv",
+                        "category": "filter",
+                        "question": "List salaries over 50000 in slices.",
+                        "ordered": False,
+                        "expected_rows": [["E001", 50000]],
+                    },
+                    {
+                        "id": "D2",
+                        "dataset": "hr.csv",
+                        "category": "count",
+                        "question": "Bad then fixed query?",
+                        "expected_rows": [[50]],
+                    },
+                    {
+                        "id": "D3",
+                        "dataset": "hr.csv",
+                        "category": "count",
+                        "question": "Always failing query?",
+                        "expected_rows": [[15]],
+                    },
+                ]
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    out_file = tmp_path / "detailed_results.yaml"
+    fake_llm = FakeLLM(
+        model_name="fake-eval-model",
+        structured_responses=[
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code="SELECT employee_id, salary FROM data ORDER BY employee_id LIMIT 8",
+            ),
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code="SELECT COUNT(*) FROM data WHERE bad_col = 'x'",
+            ),
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code="SELECT COUNT(*) AS cnt FROM data WHERE department = 'Support'",
+            ),
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code="SELECT bad_a FROM data",
+            ),
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code="SELECT bad_b FROM data",
+            ),
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code="SELECT bad_c FROM data",
+            ),
+        ],
+    )
+    run_eval_suite(llm_provider=fake_llm, golden_path=golden_file, output_path=out_file)
+    saved = yaml.safe_load(out_file.read_text(encoding="utf-8"))["results"]
+    by_id = {entry["id"]: entry for entry in saved}
+
+    assert by_id["D1"]["engine"] == "sql"
+    assert "LIMIT 8" in by_id["D1"]["code"]
+    assert by_id["D1"]["columns"] == ["employee_id", "salary"]
+    assert len(by_id["D1"]["rows"]) == 5
+    assert by_id["D1"]["attempt_traces"] == []
+
+    assert by_id["D2"]["outcome"] == "pass"
+    assert by_id["D2"]["repairs"] == 1
+    assert len(by_id["D2"]["attempt_traces"]) == 2
+    assert by_id["D2"]["attempt_traces"][0]["attempt"] == 1
+    assert "bad_col" in by_id["D2"]["attempt_traces"][0]["code"]
+    assert by_id["D2"]["attempt_traces"][0]["error"] is not None
+    assert by_id["D2"]["attempt_traces"][1]["attempt"] == 2
+    assert by_id["D2"]["attempt_traces"][1]["error"] is None
+
+    assert by_id["D3"]["outcome"] == "fail"
+    assert by_id["D3"]["status"] == "failed"
+    assert len(by_id["D3"]["attempt_traces"]) == 3
+    assert [t["code"] for t in by_id["D3"]["attempt_traces"]] == [
+        "SELECT bad_a FROM data",
+        "SELECT bad_b FROM data",
+        "SELECT bad_c FROM data",
+    ]
+    assert all(t["error"] for t in by_id["D3"]["attempt_traces"])

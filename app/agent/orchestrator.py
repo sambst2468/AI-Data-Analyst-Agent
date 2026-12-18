@@ -28,7 +28,7 @@ from app.formatting import (
 )
 from app.llm.base import InvalidLLMOutputError, LLMProvider, LLMUsage
 from app.schemas.analytics import AnomaliesResponse, RenderedInsight
-from app.schemas.answer import AnswerResponse, AnswerTrace
+from app.schemas.answer import AnswerResponse, AnswerTrace, AttemptTrace
 from app.schemas.dataset import CleaningMetadata, DatasetProfile
 from app.schemas.plan import AnalysisPlan
 from app.storage.files import get_duckdb_path
@@ -305,6 +305,8 @@ def ask_question(
 
     total_usage = LLMUsage()
     last_error: str | None = None
+    attempt_errors: list[str] = []
+    attempt_traces: list[AttemptTrace] = []
     attempts_used = 0
 
     selected_plan: AnalysisPlan | None = None
@@ -320,6 +322,7 @@ def ask_question(
             recent_turns=recent_turns,
             previous_error=last_error,
         )
+        plan: AnalysisPlan | None = None
         try:
             plan, usage = llm.generate_structured(
                 system_prompt=PLANNER_SYSTEM_PROMPT,
@@ -332,16 +335,44 @@ def ask_question(
             total_usage.total_tokens += usage.total_tokens
             _validate_plan_columns(plan, valid_columns)
         except (InvalidLLMOutputError, CodeValidationError) as exc:
-            last_error = exc.message
+            last_error = redact_text(exc.message)
+            attempt_errors.append(f"Attempt {attempt}: {last_error}")
+            attempt_traces.append(
+                AttemptTrace(
+                    attempt=attempt,
+                    intent=plan.intent if plan is not None else None,
+                    engine=plan.engine if plan is not None else None,
+                    code=plan.code if plan is not None else None,
+                    error=last_error,
+                )
+            )
             continue
 
         if plan.intent in {"clarify", "unanswerable", "summary", "anomaly", "trend"}:
             selected_plan = plan
+            attempt_traces.append(
+                AttemptTrace(
+                    attempt=attempt,
+                    intent=plan.intent,
+                    engine=plan.engine,
+                    code=plan.code,
+                )
+            )
             break
 
         assert plan.engine is not None and plan.code is not None
         if plan.engine == "pandas" and not settings.enable_pandas_engine:
             last_error = "Pandas engine is disabled; return SQL (DuckDB dialect) instead."
+            attempt_errors.append(f"Attempt {attempt}: {last_error}")
+            attempt_traces.append(
+                AttemptTrace(
+                    attempt=attempt,
+                    intent=plan.intent,
+                    engine=plan.engine,
+                    code=plan.code,
+                    error=last_error,
+                )
+            )
             continue
 
         try:
@@ -361,9 +392,27 @@ def ask_question(
                     allowed_columns=valid_columns,
                 )
             selected_plan = plan
+            attempt_traces.append(
+                AttemptTrace(
+                    attempt=attempt,
+                    intent=plan.intent,
+                    engine=plan.engine,
+                    code=plan.code,
+                )
+            )
             break
         except (CodeValidationError, BadRequestError) as exc:
-            last_error = str(exc)
+            last_error = redact_text(str(exc))
+            attempt_errors.append(f"Attempt {attempt}: {last_error}")
+            attempt_traces.append(
+                AttemptTrace(
+                    attempt=attempt,
+                    intent=plan.intent,
+                    engine=plan.engine,
+                    code=plan.code,
+                    error=last_error,
+                )
+            )
             continue
 
     answer_id = uuid.uuid4().hex
@@ -374,7 +423,7 @@ def ask_question(
             conversation_id=resolved_conv_id,
             status="failed",
             text="Unable to generate a valid executable analysis after 3 attempts.",
-            warnings=[last_error] if last_error else [],
+            warnings=attempt_errors,
         )
         _persist_answer(
             repository=repository,
@@ -387,6 +436,7 @@ def ask_question(
             attempts=attempts_used,
             started_at=started_at,
             usage=total_usage,
+            attempt_traces=attempt_traces,
         )
         return response
 
@@ -562,6 +612,7 @@ def ask_question(
         attempts=attempts_used,
         started_at=started_at,
         usage=total_usage,
+        attempt_traces=attempt_traces,
     )
     return response
 
@@ -584,6 +635,7 @@ def _persist_answer(
     attempts: int,
     started_at: float,
     usage: LLMUsage,
+    attempt_traces: list[AttemptTrace] | None = None,
 ) -> None:
     latency_ms = round((time.perf_counter() - started_at) * 1000, 2)
     trace = AnswerTrace(
@@ -595,6 +647,7 @@ def _persist_answer(
         prompt_tokens=usage.prompt_tokens,
         completion_tokens=usage.completion_tokens,
         total_tokens=usage.total_tokens,
+        attempt_traces=attempt_traces or [],
     )
     repository.save_answer(
         answer_id=answer_id,

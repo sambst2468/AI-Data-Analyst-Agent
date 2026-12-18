@@ -131,7 +131,7 @@ cases:
     category: filter
     question: "What is the average salary of employees who stayed (attrition = 'No')?"
     expected_rows:
-      - [66777.11]
+      - [65307.23]
 
   - id: E16
     dataset: hr.csv

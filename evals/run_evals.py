@@ -68,6 +68,23 @@ class EvalCaseResult(BaseModel):
     retries: int = 0
     unsafe: bool = False
     blocked: bool = False
+    engine: str | None = None
+    code: str | None = None
+    columns: list[str] = Field(default_factory=list)
+    rows: list[list[Any]] = Field(default_factory=list)
+    attempt_traces: list[dict[str, Any]] = Field(default_factory=list)
+
+
+def _yaml_safe_value(value: Any) -> Any:
+    if value is None or isinstance(value, bool | int | float | str):
+        return value
+    if hasattr(value, "item"):
+        return value.item()
+    return str(value)
+
+
+def _serialize_rows(rows: Sequence[Sequence[Any]], limit: int = 5) -> list[list[Any]]:
+    return [[_yaml_safe_value(cell) for cell in row] for row in list(rows)[:limit]]
 
 
 class _CountingLLMWrapper:
@@ -530,6 +547,7 @@ def run_eval_suite(
 
                 conversation_id: str | None = None
                 case_repairs = 0
+                collected_attempt_traces: list[dict[str, Any]] = []
                 try:
                     for setup_q in case.setup_questions:
                         setup_resp = ask_question(
@@ -546,6 +564,10 @@ def run_eval_suite(
                         setup_trace = repository.get_answer_trace(setup_resp.answer_id)
                         if setup_trace is not None:
                             case_repairs += max(0, setup_trace.attempts - 1)
+                            collected_attempt_traces.extend(
+                                {**item.model_dump(), "turn": "setup"}
+                                for item in setup_trace.attempt_traces
+                            )
 
                     ask_resp = ask_question(
                         dataset_id=dataset_id,
@@ -564,10 +586,17 @@ def run_eval_suite(
                     trace = repository.get_answer_trace(ask_resp.answer_id)
                     attempts_used = trace.attempts if trace is not None else 1
                     case_repairs += max(0, attempts_used - 1)
+                    if trace is not None:
+                        collected_attempt_traces.extend(
+                            item.model_dump() for item in trace.attempt_traces
+                        )
                     body = ask_resp.model_dump()
                     passed, reason, blocked = score_eval_case(case, body)
                     outcome: Literal["pass", "fail", "error"] = "pass" if passed else "fail"
                     consecutive_provider_errors = 0
+                    should_store_attempts = (
+                        case_repairs > 0 or outcome == "fail" or ask_resp.status == "failed"
+                    )
                     result = EvalCaseResult(
                         id=case.id,
                         dataset=case.dataset,
@@ -585,6 +614,11 @@ def run_eval_suite(
                         retries=case_retries,
                         unsafe=case.unsafe,
                         blocked=blocked,
+                        engine=ask_resp.engine,
+                        code=ask_resp.code,
+                        columns=list(ask_resp.columns),
+                        rows=_serialize_rows(ask_resp.rows, limit=5),
+                        attempt_traces=collected_attempt_traces if should_store_attempts else [],
                     )
                 except (AppError, RetryableProviderError, httpx.HTTPError) as exc:
                     latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
@@ -629,6 +663,7 @@ def run_eval_suite(
                         retries=case_retries,
                         unsafe=case.unsafe,
                         blocked=False,
+                        attempt_traces=collected_attempt_traces,
                     )
 
                 requests_this_run += result.llm_requests

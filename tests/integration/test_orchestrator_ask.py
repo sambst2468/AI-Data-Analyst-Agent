@@ -146,12 +146,22 @@ def test_A03_bad_column_repaired_on_second_attempt(tmp_path: Path) -> None:
 
 
 def test_A04_three_bad_plans_returns_failed(tmp_path: Path) -> None:
-    bad_plan = AnalysisPlan(
+    bad_plan_1 = AnalysisPlan(
         intent="query",
         engine="sql",
-        code="SELECT missing_column FROM data",
+        code="SELECT missing_col_1 FROM data",
     )
-    fake_llm = FakeLLM(structured_responses=[bad_plan, bad_plan, bad_plan])
+    bad_plan_2 = AnalysisPlan(
+        intent="query",
+        engine="sql",
+        code="SELECT missing_col_2 FROM data",
+    )
+    bad_plan_3 = AnalysisPlan(
+        intent="query",
+        engine="sql",
+        code="SELECT missing_col_3 FROM data",
+    )
+    fake_llm = FakeLLM(structured_responses=[bad_plan_1, bad_plan_2, bad_plan_3])
     with _make_client(tmp_path, fake_llm) as client:
         dataset_id = _upload_fixture(client, "hr.csv")
         resp = client.post(
@@ -164,6 +174,10 @@ def test_A04_three_bad_plans_returns_failed(tmp_path: Path) -> None:
         assert data["status"] == "failed"
         assert data["rows"] == []
         assert len(fake_llm.calls) == 3
+        assert len(data["warnings"]) == 3
+        assert "missing_col_1" in data["warnings"][0]
+        assert "missing_col_2" in data["warnings"][1]
+        assert "missing_col_3" in data["warnings"][2]
 
 
 def test_A05_ambiguous_question_clarify_executes_nothing(tmp_path: Path) -> None:
