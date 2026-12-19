@@ -24,13 +24,17 @@ def test_golden_yaml_has_30_plus_cases_and_required_coverage() -> None:
     assert len(cases) >= 30
 
     datasets = {c.dataset for c in cases}
-    assert datasets == {"hr.csv", "sales.csv", "dirty.csv"}
+    assert datasets == {"hr.csv", "sales.csv", "dirty.csv", "injection.csv"}
 
     categories = {c.category for c in cases}
     expected_categories = {
         "count",
+        "count_distinct",
         "rate",
         "filter",
+        "having",
+        "null_handling",
+        "date_filter",
         "top_n",
         "average",
         "median",
@@ -272,6 +276,7 @@ def test_eval_uses_one_request_per_case_plus_repairs(
     )
     fake_llm = FakeLLM(
         model_name="fake-eval-model",
+        max_retries=0,
         structured_responses=[
             AnalysisPlan(
                 intent="query",
@@ -493,6 +498,7 @@ def test_eval_persists_code_rows_and_per_attempt_traces_for_repaired_and_failed(
     out_file = tmp_path / "detailed_results.yaml"
     fake_llm = FakeLLM(
         model_name="fake-eval-model",
+        max_retries=0,
         structured_responses=[
             AnalysisPlan(
                 intent="query",
@@ -559,3 +565,97 @@ def test_eval_persists_code_rows_and_per_attempt_traces_for_repaired_and_failed(
     assert all(t["error"] for t in by_id["D3"]["attempt_traces"])
     assert len(by_id["D3"]["attempt_traces"][2]["error"]) >= 10
     assert by_id["D3"]["attempt_traces"][2]["error"].startswith("Unknown column 'bad_c'")
+
+
+def test_eval_per_category_accuracy_and_prompt_version_selection(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    golden_file = tmp_path / "golden_cats.yaml"
+    golden_file.write_text(
+        yaml.safe_dump(
+            {
+                "cases": [
+                    {
+                        "id": "C1",
+                        "dataset": "hr.csv",
+                        "category": "count",
+                        "question": "Total rows?",
+                        "expected_rows": [[200]],
+                    },
+                    {
+                        "id": "C2",
+                        "dataset": "hr.csv",
+                        "category": "count",
+                        "question": "Support rows?",
+                        "expected_rows": [[50]],
+                    },
+                    {
+                        "id": "C3",
+                        "dataset": "hr.csv",
+                        "category": "filter",
+                        "question": "Engineering count?",
+                        "expected_rows": [[100]],
+                    },
+                    {
+                        "id": "C4",
+                        "dataset": "hr.csv",
+                        "category": "filter",
+                        "question": "Provider error count?",
+                        "expected_rows": [[10]],
+                    },
+                ]
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    out_file = tmp_path / "cat_results.yaml"
+    fake_llm = FakeLLM(
+        model_name="fake-eval-model",
+        max_retries=0,
+        structured_responses=[
+            AnalysisPlan(intent="query", engine="sql", code="SELECT COUNT(*) FROM data"),
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code="SELECT COUNT(*) FROM data WHERE department = 'HR'",
+            ),
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code="SELECT COUNT(*) FROM data WHERE department = 'Engineering'",
+            ),
+            RetryableProviderError(504, "Deadline expired"),
+        ],
+    )
+    summary, _ = run_eval_suite(
+        llm_provider=fake_llm,
+        golden_path=golden_file,
+        output_path=out_file,
+        prompt_version="v1.1",
+    )
+    stdout = capsys.readouterr().out
+    report = yaml.safe_load(out_file.read_text(encoding="utf-8"))
+
+    assert report["planner_prompt_version"] == "v1.1"
+    assert "It is already cleaned." not in fake_llm.calls[0].system_prompt
+    assert summary["per_category"] == {
+        "count": {
+            "total_cases": 2,
+            "scored_cases": 2,
+            "passed_cases": 1,
+            "failed_cases": 1,
+            "error_cases": 0,
+            "accuracy_pct": 50.0,
+        },
+        "filter": {
+            "total_cases": 2,
+            "scored_cases": 1,
+            "passed_cases": 1,
+            "failed_cases": 0,
+            "error_cases": 1,
+            "accuracy_pct": 100.0,
+        },
+    }
+    assert "Per-category accuracy: count=1/2 (50.0%), filter=1/1 (100.0%)" in stdout

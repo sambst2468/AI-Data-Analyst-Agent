@@ -3,7 +3,7 @@ import uuid
 from typing import Any
 
 from app.agent.context import build_planner_prompt
-from app.agent.prompts import PLANNER_PROMPT_VERSION, PLANNER_SYSTEM_PROMPT
+from app.agent.prompts import PLANNER_PROMPT_VERSION, get_planner_prompt
 from app.agent.redactor import detect_pii_columns, redact_text
 from app.analytics.anomalies import detect_anomalies, load_cleaned_dataframe
 from app.analytics.facts import (
@@ -278,9 +278,11 @@ def ask_question(
     repository: DatasetRepository,
     llm: LLMProvider,
     include_insights: bool = True,
+    planner_prompt_version: str = PLANNER_PROMPT_VERSION,
 ) -> AnswerResponse:
     """Run the question orchestration pipeline and persist the answer and trace."""
     started_at = time.perf_counter()
+    resolved_prompt_version, system_prompt = get_planner_prompt(planner_prompt_version)
     record = repository.get_dataset(dataset_id, session_id)
     if record.state != "ready" or record.profile_json is None:
         raise ConflictError(
@@ -325,7 +327,7 @@ def ask_question(
         plan: AnalysisPlan | None = None
         try:
             plan, usage = llm.generate_structured(
-                system_prompt=PLANNER_SYSTEM_PROMPT,
+                system_prompt=system_prompt,
                 user_prompt=planner_prompt,
                 response_model=AnalysisPlan,
                 timeout_s=settings.llm_timeout_s,
@@ -437,6 +439,7 @@ def ask_question(
             started_at=started_at,
             usage=total_usage,
             attempt_traces=attempt_traces,
+            prompt_version=resolved_prompt_version,
         )
         return response
 
@@ -613,6 +616,7 @@ def ask_question(
         started_at=started_at,
         usage=total_usage,
         attempt_traces=attempt_traces,
+        prompt_version=resolved_prompt_version,
     )
     return response
 
@@ -636,10 +640,11 @@ def _persist_answer(
     started_at: float,
     usage: LLMUsage,
     attempt_traces: list[AttemptTrace] | None = None,
+    prompt_version: str = PLANNER_PROMPT_VERSION,
 ) -> None:
     latency_ms = round((time.perf_counter() - started_at) * 1000, 2)
     trace = AnswerTrace(
-        prompt_version=PLANNER_PROMPT_VERSION,
+        prompt_version=prompt_version,
         provider=llm.provider_name,
         model=llm.model_name,
         attempts=attempts,

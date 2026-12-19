@@ -355,10 +355,20 @@ def test_smoke_llm_separates_attempts_repairs_and_retries(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    from app.agent.prompts import PLANNER_PROMPT_VERSION, PLANNER_SYSTEM_PROMPT
+    from app.agent.prompts import (
+        PLANNER_PROMPT_VERSION,
+        PLANNER_PROMPTS,
+        PLANNER_SYSTEM_PROMPT,
+        get_planner_prompt,
+    )
     from scripts import smoke_llm
 
-    assert PLANNER_PROMPT_VERSION == "v1.1"
+    assert PLANNER_PROMPT_VERSION == "v1.2"
+    assert "v1.1" in PLANNER_PROMPTS
+    assert "v1.2" in PLANNER_PROMPTS
+    assert get_planner_prompt("v1.1")[1] != get_planner_prompt("v1.2")[1]
+    assert "COUNT(*)" in PLANNER_SYSTEM_PROMPT
+    assert "list the candidate columns" in PLANNER_SYSTEM_PROMPT
     assert "intent=anomaly" in PLANNER_SYSTEM_PROMPT
     assert "intent=trend" in PLANNER_SYSTEM_PROMPT
     assert "intent=summary" in PLANNER_SYSTEM_PROMPT

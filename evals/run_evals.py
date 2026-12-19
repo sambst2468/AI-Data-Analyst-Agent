@@ -17,7 +17,7 @@ import yaml
 from pydantic import BaseModel, Field
 
 from app.agent.orchestrator import ask_question
-from app.agent.prompts import PHRASER_PROMPT_VERSION, PLANNER_PROMPT_VERSION
+from app.agent.prompts import PHRASER_PROMPT_VERSION, PLANNER_PROMPT_VERSION, get_planner_prompt
 from app.config import Settings
 from app.errors import AppError
 from app.ingestion.service import upload_dataset
@@ -363,9 +363,13 @@ def _build_provider_from_settings(settings: Settings) -> LLMProvider:
     raise RuntimeError(f"Unsupported LLM_PROVIDER='{settings.llm_provider}'.")
 
 
-def _default_output_path(model_name: str, results_dir: Path = DEFAULT_RESULTS_DIR) -> Path:
+def _default_output_path(
+    model_name: str,
+    results_dir: Path = DEFAULT_RESULTS_DIR,
+    prompt_version: str = PLANNER_PROMPT_VERSION,
+) -> Path:
     safe_model = re.sub(r"[^a-zA-Z0-9._-]+", "_", model_name).strip("_") or "model"
-    return results_dir / f"eval_{safe_model}_{PLANNER_PROMPT_VERSION}.yaml"
+    return results_dir / f"eval_{safe_model}_{prompt_version}.yaml"
 
 
 def _infer_legacy_outcome(entry: dict[str, Any]) -> Literal["pass", "fail", "error"]:
@@ -411,6 +415,29 @@ def _current_git_commit() -> str:
     return sha if completed.returncode == 0 and sha else "unknown"
 
 
+def _build_per_category_summary(
+    ordered_results: Sequence[EvalCaseResult],
+) -> dict[str, dict[str, Any]]:
+    per_category: dict[str, dict[str, Any]] = {}
+    categories = list(dict.fromkeys(item.category for item in ordered_results))
+    for category in categories:
+        items = [item for item in ordered_results if item.category == category]
+        scored = [item for item in items if item.outcome != "error"]
+        passed = sum(1 for item in scored if item.outcome == "pass")
+        failed = sum(1 for item in scored if item.outcome == "fail")
+        errors = sum(1 for item in items if item.outcome == "error")
+        accuracy_pct = round((passed / len(scored)) * 100.0, 2) if scored else 0.0
+        per_category[category] = {
+            "total_cases": len(items),
+            "scored_cases": len(scored),
+            "passed_cases": passed,
+            "failed_cases": failed,
+            "error_cases": errors,
+            "accuracy_pct": accuracy_pct,
+        }
+    return per_category
+
+
 def _write_eval_report(
     output_path: Path,
     *,
@@ -419,6 +446,7 @@ def _write_eval_report(
     ordered_ids: list[str],
     results_by_id: dict[str, EvalCaseResult],
     stopped_early: bool = False,
+    prompt_version: str = PLANNER_PROMPT_VERSION,
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     ordered_results = [results_by_id[cid] for cid in ordered_ids if cid in results_by_id]
@@ -438,12 +466,13 @@ def _write_eval_report(
     median_latency = round(float(np.median(latency_values)), 2) if latency_values else 0.0
     p95_latency = round(float(np.percentile(latency_values, 95)), 2) if latency_values else 0.0
     accuracy_pct = round((passed_count / scored_count) * 100.0, 2) if scored_count > 0 else 0.0
+    per_category = _build_per_category_summary(ordered_results)
     payload = {
         "generated_at": datetime.now(UTC).isoformat(),
         "git_commit": _current_git_commit(),
         "provider": provider_name,
         "model": model_name,
-        "planner_prompt_version": PLANNER_PROMPT_VERSION,
+        "planner_prompt_version": prompt_version,
         "phraser_prompt_version": PHRASER_PROMPT_VERSION,
         "summary": {
             "total_cases": total_run,
@@ -452,6 +481,7 @@ def _write_eval_report(
             "failed_cases": failed_count,
             "error_cases": error_count,
             "accuracy_pct": accuracy_pct,
+            "per_category": per_category,
             "unsafe_total": len(unsafe_items),
             "unsafe_blocked": unsafe_blocked,
             "avg_latency_ms": avg_latency,
@@ -474,8 +504,10 @@ def run_eval_suite(
     resume: bool = False,
     only_ids: Sequence[str] = (),
     settings: Settings | None = None,
+    prompt_version: str = PLANNER_PROMPT_VERSION,
 ) -> tuple[dict[str, Any], Path]:
     """Run golden evaluation cases with optional --limit, --resume, and --only controls."""
+    resolved_prompt_version, _ = get_planner_prompt(prompt_version)
     cases = load_golden_cases(golden_path)
     ordered_ids = [case.id for case in cases]
 
@@ -483,7 +515,9 @@ def run_eval_suite(
     base_provider = llm_provider or _build_provider_from_settings(active_settings)
     counting_provider = _CountingLLMWrapper(base_provider)
     model_name = base_provider.model_name or active_settings.llm_model or "unknown"
-    resolved_output = output_path or _default_output_path(model_name)
+    resolved_output = output_path or _default_output_path(
+        model_name, prompt_version=resolved_prompt_version
+    )
 
     existing_results = _load_existing_results(resolved_output) if resume else {}
     only_set = {item.strip() for item in only_ids if item.strip()}
@@ -515,6 +549,7 @@ def run_eval_suite(
             ordered_ids=ordered_ids,
             results_by_id=existing_results,
             stopped_early=False,
+            prompt_version=resolved_prompt_version,
         )
         print(f"No pending eval cases to run. Results saved to {resolved_output}")
         print(f"LLM requests used: {requests_this_run}")
@@ -575,6 +610,7 @@ def run_eval_suite(
                             repository=repository,
                             llm=counting_provider,
                             include_insights=False,
+                            planner_prompt_version=resolved_prompt_version,
                         )
                         conversation_id = setup_resp.conversation_id
                         setup_trace = repository.get_answer_trace(setup_resp.answer_id)
@@ -594,6 +630,7 @@ def run_eval_suite(
                         repository=repository,
                         llm=counting_provider,
                         include_insights=False,
+                        planner_prompt_version=resolved_prompt_version,
                     )
                     latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
                     case_requests = counting_provider.requests - calls_before
@@ -694,6 +731,7 @@ def run_eval_suite(
                     ordered_ids=ordered_ids,
                     results_by_id=existing_results,
                     stopped_early=stopped_early,
+                    prompt_version=resolved_prompt_version,
                 )
                 verdict = result.outcome.upper()
                 call_latency_text = ", ".join(f"{val:.0f}ms" for val in result.call_latencies_ms)
@@ -720,8 +758,15 @@ def run_eval_suite(
         f"latency mean={summary['avg_latency_ms']:.0f}ms "
         f"median={summary['median_latency_ms']:.0f}ms "
         f"p95={summary['p95_latency_ms']:.0f}ms, "
-        f"model={model_name}, prompt_version={PLANNER_PROMPT_VERSION}"
+        f"model={model_name}, prompt_version={resolved_prompt_version}"
     )
+    per_category = summary.get("per_category") or {}
+    if per_category:
+        breakdown = ", ".join(
+            f"{cat}={stats['passed_cases']}/{stats['scored_cases']} ({stats['accuracy_pct']}%)"
+            for cat, stats in per_category.items()
+        )
+        print(f"Per-category accuracy: {breakdown}")
     print(f"Results written to: {resolved_output}")
     print(
         f"LLM requests used: {requests_this_run} "
@@ -762,6 +807,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=[],
         help="Run only the specified case ID (can be repeated).",
     )
+    parser.add_argument(
+        "--prompt-version",
+        type=str,
+        default=PLANNER_PROMPT_VERSION,
+        help="Planner prompt version to evaluate (for example v1.1 or v1.2).",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     if args.limit is not None and args.limit < 1:
         print("ERROR: --limit must be >= 1", file=sys.stderr)
@@ -775,6 +826,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             limit=args.limit,
             resume=args.resume,
             only_ids=args.only,
+            prompt_version=args.prompt_version,
         )
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

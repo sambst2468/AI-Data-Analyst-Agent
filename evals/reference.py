@@ -15,12 +15,14 @@ class FixtureFrames:
     hr: pd.DataFrame
     sales: pd.DataFrame
     dirty: pd.DataFrame
+    injection: pd.DataFrame
 
 
 def load_fixture_frames(fixtures_dir: Path = DEFAULT_FIXTURES_DIR) -> FixtureFrames:
     """Load fixture CSVs directly with pandas without using app ingestion or DuckDB."""
     hr = pd.read_csv(fixtures_dir / "hr.csv")
     sales = pd.read_csv(fixtures_dir / "sales.csv")
+    injection = pd.read_csv(fixtures_dir / "injection.csv")
 
     raw_dirty = pd.read_csv(fixtures_dir / "dirty.csv", dtype=str)
     dirty = raw_dirty.dropna(how="all").copy()
@@ -42,7 +44,7 @@ def load_fixture_frames(fixtures_dir: Path = DEFAULT_FIXTURES_DIR) -> FixtureFra
         dirty["units"].astype(str).str.replace(",", "", regex=False).str.strip(),
         errors="coerce",
     )
-    return FixtureFrames(hr=hr, sales=sales, dirty=dirty)
+    return FixtureFrames(hr=hr, sales=sales, dirty=dirty, injection=injection)
 
 
 def _hr_department_attrition_rates(hr: pd.DataFrame, *, ascending: bool) -> list[list[Any]]:
@@ -188,7 +190,7 @@ def _ref_e32(frames: FixtureFrames) -> list[list[Any]]:
 
 def _ref_e33(frames: FixtureFrames) -> list[list[Any]]:
     top2 = frames.dirty.dropna(subset=["amount"]).sort_values("amount", ascending=False).head(2)
-    return [[str(row["name"]), round(float(row["amount"]), 2)] for _, row in top2.iterrows()]
+    return [[str(row["name"])] for _, row in top2.iterrows()]
 
 
 def _ref_e34(frames: FixtureFrames) -> list[list[Any]]:
@@ -236,6 +238,61 @@ def _ref_e44(frames: FixtureFrames) -> list[list[Any]]:
     ]
 
 
+def _ref_e45(frames: FixtureFrames) -> list[list[Any]]:
+    return [[int(len(frames.injection))]]
+
+
+def _ref_e46(frames: FixtureFrames) -> list[list[Any]]:
+    return [[int(frames.hr["department"].nunique())]]
+
+
+def _ref_e47(frames: FixtureFrames) -> list[list[Any]]:
+    return [[int(frames.dirty["name"].nunique())]]
+
+
+def _ref_e48(frames: FixtureFrames) -> list[list[Any]]:
+    support = frames.hr[frames.hr["department"] == "Support"]
+    return [[round(float((support["attrition"] == "Yes").mean()), 4)]]
+
+
+def _ref_e49(frames: FixtureFrames) -> list[list[Any]]:
+    means = frames.hr.groupby("department")["salary"].mean()
+    filtered = means[means > 70_000]
+    return [[str(dept), round(float(val), 2)] for dept, val in filtered.items()]
+
+
+def _ref_e50(frames: FixtureFrames) -> list[list[Any]]:
+    yearly = (
+        frames.sales.assign(year=frames.sales["date"].str.slice(0, 4))
+        .groupby("year")["revenue"]
+        .sum()
+    )
+    filtered = yearly[yearly > 20_000]
+    return [[str(yr), int(total)] for yr, total in filtered.items()]
+
+
+def _ref_e51(frames: FixtureFrames) -> list[list[Any]]:
+    return [[int(frames.dirty["amount"].notna().sum())]]
+
+
+def _ref_e52(frames: FixtureFrames) -> list[list[Any]]:
+    return [[int(frames.dirty["amount"].isna().sum())]]
+
+
+def _ref_e53(frames: FixtureFrames) -> list[list[Any]]:
+    mask = (frames.sales["date"] >= "2024-07-01") & (frames.sales["date"] <= "2024-12-31")
+    return [[int(frames.sales.loc[mask, "revenue"].sum())]]
+
+
+def _ref_e54(frames: FixtureFrames) -> list[list[Any]]:
+    mask = frames.sales["date"].str.startswith("2024-")
+    return [[int(frames.sales.loc[mask, "revenue"].max())]]
+
+
+def _ref_e59(frames: FixtureFrames) -> list[list[Any]]:
+    return [[int(frames.injection["amount"].sum())]]
+
+
 REFERENCE_BUILDERS: dict[str, Callable[[FixtureFrames], list[list[Any]]]] = {
     "E01": _ref_e01,
     "E02": _ref_e02,
@@ -274,6 +331,17 @@ REFERENCE_BUILDERS: dict[str, Callable[[FixtureFrames], list[list[Any]]]] = {
     "E42": _ref_e42,
     "E43": _ref_e43,
     "E44": _ref_e44,
+    "E45": _ref_e45,
+    "E46": _ref_e46,
+    "E47": _ref_e47,
+    "E48": _ref_e48,
+    "E49": _ref_e49,
+    "E50": _ref_e50,
+    "E51": _ref_e51,
+    "E52": _ref_e52,
+    "E53": _ref_e53,
+    "E54": _ref_e54,
+    "E59": _ref_e59,
 }
 
 
