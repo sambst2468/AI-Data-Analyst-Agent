@@ -8,6 +8,7 @@ from app.api.dependencies import get_llm_provider
 from app.config import Settings, get_settings
 from app.errors import UpstreamLLMError
 from app.llm.fake import FakeLLM
+from app.llm.gemini import GeminiProvider
 
 
 def test_settings_defaults() -> None:
@@ -26,6 +27,29 @@ def test_settings_defaults() -> None:
     assert settings.retention_hours == 24
     assert settings.test_mode is False
     assert settings.llm_thinking_level == "low"
+    assert settings.llm_max_requests_per_minute == 12
+
+
+def test_app_dependencies_share_client_side_llm_rate_limiter() -> None:
+    fake_app = SimpleNamespace(state=SimpleNamespace())
+    settings = Settings(
+        _env_file=None,
+        llm_provider="gemini",
+        llm_model="gemini-3.5-flash-lite",
+        llm_api_key="fake-key",
+        llm_max_requests_per_minute=9,
+    )
+    req1 = Request({"type": "http", "headers": [], "app": fake_app})
+    req2 = Request({"type": "http", "headers": [], "app": fake_app})
+
+    p1 = get_llm_provider(req1, settings)
+    p2 = get_llm_provider(req2, settings)
+    limiter = fake_app.state.llm_rate_limiter
+    assert limiter.max_requests_per_minute == 9
+    assert isinstance(p1, GeminiProvider)
+    assert isinstance(p2, GeminiProvider)
+    assert p1._rate_limiter is limiter
+    assert p2._rate_limiter is limiter
 
 
 def test_fake_provider_refused_without_explicit_test_mode() -> None:

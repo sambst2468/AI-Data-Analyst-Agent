@@ -11,6 +11,7 @@ from app.llm.base import LLMProvider
 from app.llm.fake import build_demo_fake_llm
 from app.llm.gemini import GeminiProvider
 from app.llm.openai_compat import OpenAICompatProvider
+from app.llm.rate_limit import LLMRateLimiter
 from app.storage.db import create_sqlite_engine, init_db
 from app.storage.files import get_metadata_db_path
 from app.storage.repository import DatasetRepository
@@ -46,6 +47,18 @@ def get_rate_limiter(request: Request) -> SlidingWindowRateLimiter:
     if limiter is None:
         limiter = SlidingWindowRateLimiter()
         request.app.state.rate_limiter = limiter
+    return limiter
+
+
+def get_llm_rate_limiter(
+    request: Request,
+    settings: Settings,
+) -> LLMRateLimiter:
+    """Return or lazily initialize the shared outbound LLM client-side rate limiter."""
+    limiter: LLMRateLimiter | None = getattr(request.app.state, "llm_rate_limiter", None)
+    if limiter is None:
+        limiter = LLMRateLimiter(max_requests_per_minute=settings.llm_max_requests_per_minute)
+        request.app.state.llm_rate_limiter = limiter
     return limiter
 
 
@@ -93,16 +106,22 @@ def get_llm_provider(
             )
         return build_demo_fake_llm()
     if provider_name == "gemini":
+        llm_limiter = get_llm_rate_limiter(request, settings)
         return GeminiProvider(
             api_key=settings.llm_api_key,
             model_name=settings.llm_model,
             thinking_level=settings.llm_thinking_level,
+            max_requests_per_minute=settings.llm_max_requests_per_minute,
+            rate_limiter=llm_limiter,
         )
     if provider_name in {"openai_compat", "openai"}:
+        llm_limiter = get_llm_rate_limiter(request, settings)
         return OpenAICompatProvider(
             api_key=settings.llm_api_key,
             model_name=settings.llm_model,
             base_url=settings.llm_base_url,
+            max_requests_per_minute=settings.llm_max_requests_per_minute,
+            rate_limiter=llm_limiter,
         )
     raise UpstreamLLMError(
         f"Unsupported LLM provider '{settings.llm_provider}'.",

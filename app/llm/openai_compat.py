@@ -13,6 +13,7 @@ from app.llm.base import (
     RetryableProviderError,
     run_with_retries,
 )
+from app.llm.rate_limit import LLMRateLimiter, check_rate_limit_429
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -32,6 +33,9 @@ class OpenAICompatProvider:
         base_delay_s: float = 0.5,
         sleep_fn: Callable[[float], None] = time.sleep,
         on_retry: Callable[[], None] | None = None,
+        on_wait: Callable[[float], None] | None = None,
+        max_requests_per_minute: int = 12,
+        rate_limiter: LLMRateLimiter | None = None,
     ) -> None:
         self._api_key = api_key
         self.model_name = model_name.strip()
@@ -40,6 +44,12 @@ class OpenAICompatProvider:
         self._base_delay_s = base_delay_s
         self._sleep_fn = sleep_fn
         self.on_retry = on_retry
+        self.on_wait = on_wait
+        self._rate_limiter = rate_limiter or LLMRateLimiter(
+            max_requests_per_minute=max_requests_per_minute,
+            sleep_fn=sleep_fn,
+            on_wait=on_wait,
+        )
 
     def _post_chat(
         self,
@@ -61,6 +71,7 @@ class OpenAICompatProvider:
         }
 
         def _invoke() -> dict[str, Any]:
+            self._rate_limiter.acquire()
             try:
                 response = httpx.post(url, headers=headers, json=payload, timeout=timeout_s)
             except httpx.TimeoutException as exc:
@@ -71,7 +82,18 @@ class OpenAICompatProvider:
             except httpx.HTTPError as exc:
                 raise RetryableProviderError(502, str(exc)) from exc
 
-            if response.status_code == 429 or response.status_code >= 500:
+            if response.status_code == 429:
+                retry_delay_s = check_rate_limit_429(
+                    message=response.text[:500],
+                    details=response.text[:500],
+                    headers=getattr(response, "headers", None),
+                )
+                raise RetryableProviderError(
+                    429,
+                    response.text[:200],
+                    retry_after_s=retry_delay_s,
+                )
+            if response.status_code >= 500:
                 raise RetryableProviderError(response.status_code, response.text[:200])
             if response.status_code >= 400:
                 raise UpstreamLLMError(
@@ -87,6 +109,7 @@ class OpenAICompatProvider:
             base_delay_s=self._base_delay_s,
             sleep_fn=self._sleep_fn,
             on_retry=self.on_retry,
+            on_wait=self.on_wait,
         )
 
     @staticmethod

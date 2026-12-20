@@ -475,3 +475,230 @@ def test_gemini_hard_deadline_and_disables_sdk_retries(monkeypatch: pytest.Monke
         assert elapsed_fail < 0.35
     finally:
         release_slow_calls.set()
+
+
+def test_llm_rate_limiter_sliding_window_and_wait_notifications() -> None:
+    from app.llm.rate_limit import LLMRateLimiter
+
+    now = 0.0
+    sleeps: list[float] = []
+    waits: list[float] = []
+
+    def fake_clock() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    limiter = LLMRateLimiter(
+        max_requests_per_minute=3,
+        window_s=60.0,
+        clock=fake_clock,
+        sleep_fn=fake_sleep,
+        on_wait=waits.append,
+    )
+
+    assert limiter.acquire() == 0.0
+    now = 10.0
+    assert limiter.acquire() == 0.0
+    now = 20.0
+    assert limiter.acquire() == 0.0
+    assert limiter.recorded_count() == 3
+    assert sleeps == []
+
+    slept_4 = limiter.acquire()
+    assert slept_4 == pytest.approx(40.0)
+    assert now == pytest.approx(60.0)
+    assert sleeps == [pytest.approx(40.0)]
+    assert waits == [pytest.approx(40.0)]
+
+    slept_5 = limiter.acquire()
+    assert slept_5 == pytest.approx(10.0)
+    assert now == pytest.approx(70.0)
+    assert limiter.recorded_count() == 3
+
+
+def test_gemini_rate_limiter_counts_retries_and_honors_429_delay_and_daily_quota(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.llm import gemini as gemini_mod
+    from app.llm.rate_limit import LLMRateLimiter
+
+    now = 0.0
+    sleeps: list[float] = []
+    waits: list[float] = []
+
+    def fake_clock() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        sleeps.append(seconds)
+        now += seconds
+
+    class _FakeUsage:
+        prompt_token_count = 4
+        candidates_token_count = 2
+        total_token_count = 6
+
+    class _FakeResponse:
+        def __init__(self, text: str) -> None:
+            self.text = text
+            self.usage_metadata = _FakeUsage()
+
+    class _FakeModels:
+        def __init__(self, outcomes: list[Any]) -> None:
+            self._outcomes = outcomes
+
+        def generate_content(self, **_kwargs: Any) -> _FakeResponse:
+            nxt = self._outcomes.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return _FakeResponse(str(nxt))
+
+    class _FakeClient:
+        def __init__(self, outcomes: list[Any]) -> None:
+            self.models = _FakeModels(outcomes)
+
+    outcomes: list[Any] = [
+        genai_errors.APIError(
+            429,
+            {
+                "error": {
+                    "code": 429,
+                    "message": "Quota exceeded for GenerateRequestsPerMinute. Please retry in 55s.",
+                }
+            },
+        ),
+        "ok-after-rpm",
+        genai_errors.APIError(
+            429,
+            {
+                "error": {
+                    "code": 429,
+                    "message": "Rate limit exceeded.",
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                            "retryDelay": "120s",
+                        }
+                    ],
+                }
+            },
+        ),
+        "ok-after-cap",
+    ]
+    monkeypatch.setattr(gemini_mod.genai, "Client", lambda **_kw: _FakeClient(outcomes))
+
+    limiter = LLMRateLimiter(
+        max_requests_per_minute=3,
+        window_s=60.0,
+        clock=fake_clock,
+        sleep_fn=fake_sleep,
+        on_wait=waits.append,
+    )
+    provider = GeminiProvider(
+        api_key="fake-key",
+        model_name="gemini-3.5-flash-lite",
+        max_retries=2,
+        base_delay_s=0.5,
+        sleep_fn=fake_sleep,
+        on_wait=waits.append,
+        rate_limiter=limiter,
+    )
+
+    text1, _ = provider.generate_text(system_prompt="s", user_prompt="u", timeout_s=5)
+    assert text1 == "ok-after-rpm"
+    assert sleeps[0] == pytest.approx(56.0)
+    assert limiter.recorded_count() == 2
+
+    text2, _ = provider.generate_text(system_prompt="s", user_prompt="u", timeout_s=5)
+    assert text2 == "ok-after-cap"
+    assert sleeps[1] == pytest.approx(90.0)
+    assert waits[:2] == [pytest.approx(56.0), pytest.approx(90.0)]
+
+    daily_calls = 0
+
+    class _DailyModels:
+        def generate_content(self, **_kwargs: Any) -> _FakeResponse:
+            nonlocal daily_calls
+            daily_calls += 1
+            raise genai_errors.APIError(
+                429,
+                {
+                    "error": {
+                        "code": 429,
+                        "message": "Quota exceeded for GenerateRequestsPerDayPerProjectPerModel.",
+                    }
+                },
+            )
+
+    class _DailyClient:
+        def __init__(self) -> None:
+            self.models = _DailyModels()
+
+    monkeypatch.setattr(gemini_mod.genai, "Client", lambda **_kw: _DailyClient())
+    sleeps_before_daily = len(sleeps)
+    daily_provider = GeminiProvider(
+        api_key="fake-key",
+        model_name="gemini-3.5-flash-lite",
+        max_retries=2,
+        base_delay_s=0.5,
+        sleep_fn=fake_sleep,
+        on_wait=waits.append,
+        max_requests_per_minute=10,
+    )
+    with pytest.raises(UpstreamLLMError, match="daily quota exceeded"):
+        daily_provider.generate_text(system_prompt="s", user_prompt="u", timeout_s=5)
+    assert daily_calls == 1
+    assert len(sleeps) == sleeps_before_daily
+
+
+def test_openai_compat_rate_limit_headers_and_daily_quota(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.llm import openai_compat as compat_mod
+
+    sleeps: list[float] = []
+
+    class _FakeResp:
+        def __init__(
+            self,
+            status_code: int,
+            body: dict[str, Any],
+            text: str = "",
+            headers: dict[str, str] | None = None,
+        ) -> None:
+            self.status_code = status_code
+            self._body = body
+            self.text = text
+            self.headers = headers or {}
+
+        def json(self) -> dict[str, Any]:
+            return self._body
+
+    responses = [
+        _FakeResp(429, {}, "rate limit", headers={"Retry-After": "40"}),
+        _FakeResp(200, {"choices": [{"message": {"content": "ok"}}], "usage": {}}),
+        _FakeResp(429, {}, "Daily limit reached (requests per day)."),
+    ]
+    monkeypatch.setattr(compat_mod.httpx, "post", lambda *_a, **_kw: responses.pop(0))
+
+    provider = OpenAICompatProvider(
+        api_key="k",
+        model_name="m",
+        base_url="https://example.invalid/v1",
+        max_retries=2,
+        base_delay_s=0.5,
+        sleep_fn=sleeps.append,
+        max_requests_per_minute=10,
+    )
+    text, _ = provider.generate_text(system_prompt="s", user_prompt="u", timeout_s=5)
+    assert text == "ok"
+    assert sleeps == [pytest.approx(41.0)]
+
+    with pytest.raises(UpstreamLLMError, match="daily quota exceeded"):
+        provider.generate_text(system_prompt="s", user_prompt="u", timeout_s=5)
+    assert len(sleeps) == 1

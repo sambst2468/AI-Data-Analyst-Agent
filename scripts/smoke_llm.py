@@ -12,6 +12,7 @@ from app.ingestion.service import upload_dataset
 from app.llm.base import LLMProvider, LLMUsage
 from app.llm.gemini import GeminiProvider
 from app.llm.openai_compat import OpenAICompatProvider
+from app.llm.rate_limit import LLMRateLimiter
 from app.schemas.answer import AnswerResponse
 from app.storage.db import create_sqlite_engine, init_db
 from app.storage.files import get_metadata_db_path
@@ -81,17 +82,22 @@ def _one_line(text: str) -> str:
 
 def _build_provider(settings: Settings) -> LLMProvider:
     provider_name = settings.llm_provider.strip().lower()
+    rate_limiter = LLMRateLimiter(max_requests_per_minute=settings.llm_max_requests_per_minute)
     if provider_name == "gemini":
         return GeminiProvider(
             api_key=settings.llm_api_key,
             model_name=settings.llm_model,
             thinking_level=settings.llm_thinking_level,
+            max_requests_per_minute=settings.llm_max_requests_per_minute,
+            rate_limiter=rate_limiter,
         )
     if provider_name in {"openai_compat", "openai"}:
         return OpenAICompatProvider(
             api_key=settings.llm_api_key,
             model_name=settings.llm_model,
             base_url=settings.llm_base_url,
+            max_requests_per_minute=settings.llm_max_requests_per_minute,
+            rate_limiter=rate_limiter,
         )
     raise RuntimeError(f"Unsupported LLM_PROVIDER: {settings.llm_provider}")
 

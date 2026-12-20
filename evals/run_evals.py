@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -24,6 +24,7 @@ from app.ingestion.service import upload_dataset
 from app.llm.base import LLMProvider, RetryableProviderError
 from app.llm.gemini import GeminiProvider
 from app.llm.openai_compat import OpenAICompatProvider
+from app.llm.rate_limit import LLMRateLimiter
 from app.storage.db import create_sqlite_engine, init_db
 from app.storage.files import get_metadata_db_path
 from app.storage.repository import DatasetRepository
@@ -342,8 +343,23 @@ def load_golden_cases(golden_path: Path = DEFAULT_GOLDEN_PATH) -> list[EvalCase]
     return [EvalCase.model_validate(item) for item in raw["cases"]]
 
 
-def _build_provider_from_settings(settings: Settings) -> LLMProvider:
+def _print_rate_limit_wait(wait_s: float) -> None:
+    wait_seconds = max(1, math.ceil(wait_s))
+    print(f"waiting {wait_seconds}s for rate limit", flush=True)
+
+
+def _build_provider_from_settings(
+    settings: Settings,
+    *,
+    on_wait: Callable[[float], None] | None = None,
+    rate_limiter: LLMRateLimiter | None = None,
+) -> LLMProvider:
     provider_name = settings.llm_provider.strip().lower()
+    resolved_wait = on_wait if on_wait is not None else _print_rate_limit_wait
+    limiter = rate_limiter or LLMRateLimiter(
+        max_requests_per_minute=settings.llm_max_requests_per_minute,
+        on_wait=resolved_wait,
+    )
     if provider_name == "gemini":
         if not settings.llm_api_key or not settings.llm_model:
             raise RuntimeError("LLM_API_KEY and LLM_MODEL must be set in environment.")
@@ -351,6 +367,9 @@ def _build_provider_from_settings(settings: Settings) -> LLMProvider:
             api_key=settings.llm_api_key,
             model_name=settings.llm_model,
             thinking_level=settings.llm_thinking_level,
+            on_wait=resolved_wait,
+            max_requests_per_minute=settings.llm_max_requests_per_minute,
+            rate_limiter=limiter,
         )
     if provider_name in {"openai_compat", "openai"}:
         if not settings.llm_api_key or not settings.llm_model:
@@ -359,6 +378,9 @@ def _build_provider_from_settings(settings: Settings) -> LLMProvider:
             api_key=settings.llm_api_key,
             model_name=settings.llm_model,
             base_url=settings.llm_base_url,
+            on_wait=resolved_wait,
+            max_requests_per_minute=settings.llm_max_requests_per_minute,
+            rate_limiter=limiter,
         )
     raise RuntimeError(f"Unsupported LLM_PROVIDER='{settings.llm_provider}'.")
 
@@ -566,6 +588,7 @@ def run_eval_suite(
             llm_provider=base_provider.provider_name,
             llm_model=model_name,
             llm_thinking_level=active_settings.llm_thinking_level,
+            llm_max_requests_per_minute=active_settings.llm_max_requests_per_minute,
             enable_pandas_engine=active_settings.enable_pandas_engine,
             send_sample_values=active_settings.send_sample_values,
             query_timeout_s=active_settings.query_timeout_s,

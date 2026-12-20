@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -659,3 +660,112 @@ def test_eval_per_category_accuracy_and_prompt_version_selection(
         },
     }
     assert "Per-category accuracy: count=1/2 (50.0%), filter=1/1 (100.0%)" in stdout
+
+
+def test_eval_prints_waiting_message_on_rate_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from google.genai import errors as genai_errors
+
+    from app.config import Settings
+    from app.llm import gemini as gemini_mod
+
+    golden_file = tmp_path / "golden_wait.yaml"
+    golden_file.write_text(
+        yaml.safe_dump(
+            {
+                "cases": [
+                    {
+                        "id": "W1",
+                        "dataset": "hr.csv",
+                        "category": "count",
+                        "question": "Total rows?",
+                        "expected_rows": [[200]],
+                    },
+                    {
+                        "id": "W2",
+                        "dataset": "hr.csv",
+                        "category": "count",
+                        "question": "Total rows again?",
+                        "expected_rows": [[200]],
+                    },
+                ]
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    out_file = tmp_path / "wait_results.yaml"
+
+    now = 0.0
+
+    def fake_monotonic() -> float:
+        return now
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    from app.llm import base as llm_base
+    from app.llm import rate_limit as llm_rate_limit
+
+    monkeypatch.setattr(llm_rate_limit.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(llm_rate_limit.time, "sleep", fake_sleep)
+    monkeypatch.setattr(llm_base.time, "sleep", fake_sleep)
+
+    plan_json = AnalysisPlan(
+        intent="query",
+        engine="sql",
+        code="SELECT COUNT(*) FROM data",
+    ).model_dump_json()
+
+    class _Usage:
+        prompt_token_count = 5
+        candidates_token_count = 3
+        total_token_count = 8
+
+    class _Resp:
+        def __init__(self, text: str) -> None:
+            self.text = text
+            self.usage_metadata = _Usage()
+
+    outcomes: list[Any] = [
+        genai_errors.APIError(
+            429,
+            {"error": {"code": 429, "message": "Please retry in 55s."}},
+        ),
+        plan_json,
+        plan_json,
+    ]
+
+    class _Models:
+        def generate_content(self, **_kwargs: Any) -> _Resp:
+            nxt = outcomes.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return _Resp(str(nxt))
+
+    class _Client:
+        def __init__(self) -> None:
+            self.models = _Models()
+
+    monkeypatch.setattr(gemini_mod.genai, "Client", lambda **_kw: _Client())
+
+    eval_settings = Settings(
+        _env_file=None,
+        llm_provider="gemini",
+        llm_model="gemini-3.5-flash-lite",
+        llm_api_key="fake-key",
+        llm_max_requests_per_minute=2,
+    )
+    summary, _ = run_eval_suite(
+        golden_path=golden_file,
+        output_path=out_file,
+        settings=eval_settings,
+    )
+    stdout = capsys.readouterr().out
+    assert summary["passed_cases"] == 2
+    assert "waiting 56s for rate limit" in stdout
+    assert "waiting 4s for rate limit" in stdout

@@ -19,6 +19,7 @@ from app.llm.base import (
     RetryableProviderError,
     run_with_retries,
 )
+from app.llm.rate_limit import LLMRateLimiter, check_rate_limit_429
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -90,6 +91,9 @@ class GeminiProvider:
         base_delay_s: float = 0.5,
         sleep_fn: Callable[[float], None] = time.sleep,
         on_retry: Callable[[], None] | None = None,
+        on_wait: Callable[[float], None] | None = None,
+        max_requests_per_minute: int = 12,
+        rate_limiter: LLMRateLimiter | None = None,
     ) -> None:
         self._api_key = api_key
         self.model_name = model_name.strip()
@@ -98,6 +102,12 @@ class GeminiProvider:
         self._base_delay_s = base_delay_s
         self._sleep_fn = sleep_fn
         self.on_retry = on_retry
+        self.on_wait = on_wait
+        self._rate_limiter = rate_limiter or LLMRateLimiter(
+            max_requests_per_minute=max_requests_per_minute,
+            sleep_fn=sleep_fn,
+            on_wait=on_wait,
+        )
 
     def _build_client(self, timeout_s: float) -> genai.Client:
         if not self._api_key.strip():
@@ -134,6 +144,7 @@ class GeminiProvider:
         client = self._build_client(timeout_s)
 
         def _invoke() -> genai_types.GenerateContentResponse:
+            self._rate_limiter.acquire()
             executor = ThreadPoolExecutor(max_workers=1)
             future = executor.submit(
                 client.models.generate_content,
@@ -159,7 +170,19 @@ class GeminiProvider:
                 ) from exc
             except genai_errors.APIError as exc:
                 status = int(exc.code or 502)
-                if status == 429 or status >= 500:
+                if status == 429:
+                    headers = getattr(exc.response, "headers", None)
+                    retry_delay_s = check_rate_limit_429(
+                        message=str(exc.message or "Rate limited"),
+                        details=getattr(exc, "details", None),
+                        headers=headers,
+                    )
+                    raise RetryableProviderError(
+                        429,
+                        str(exc.message or "Rate limited"),
+                        retry_after_s=retry_delay_s,
+                    ) from exc
+                if status >= 500:
                     raise RetryableProviderError(
                         status,
                         str(exc.message or "Transient error"),
@@ -178,6 +201,7 @@ class GeminiProvider:
             base_delay_s=self._base_delay_s,
             sleep_fn=self._sleep_fn,
             on_retry=self.on_retry,
+            on_wait=self.on_wait,
         )
 
     def generate_structured(

@@ -20,11 +20,19 @@ class LLMUsage(BaseModel):
 class RetryableProviderError(Exception):
     """Transient 429, 5xx, or per-call timeout error eligible for exponential-backoff retry."""
 
-    def __init__(self, status_code: int, message: str, *, is_timeout: bool = False) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        *,
+        is_timeout: bool = False,
+        retry_after_s: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.message = message
         self.is_timeout = is_timeout
+        self.retry_after_s = retry_after_s
 
 
 class InvalidLLMOutputError(ValueError):
@@ -69,6 +77,7 @@ def run_with_retries[TResult](
     base_delay_s: float = 0.5,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_retry: Callable[[], None] | None = None,
+    on_wait: Callable[[float], None] | None = None,
 ) -> TResult:
     """Execute operation with exponential backoff retries (up to 4 total tries on 503)."""
     last_error: RetryableProviderError | None = None
@@ -83,8 +92,15 @@ def run_with_retries[TResult](
                 break
             if on_retry is not None:
                 on_retry()
-            if base_delay_s > 0:
-                sleep_fn(base_delay_s * (2**attempt))
+            delay_s = (
+                exc.retry_after_s
+                if exc.retry_after_s is not None
+                else (base_delay_s * (2**attempt))
+            )
+            if delay_s > 0:
+                if on_wait is not None:
+                    on_wait(delay_s)
+                sleep_fn(delay_s)
         except GatewayTimeoutError:
             raise
     assert last_error is not None

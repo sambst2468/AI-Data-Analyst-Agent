@@ -19,6 +19,7 @@ class Settings(BaseSettings):
     llm_api_key: str = Field(default="", repr=False)
     llm_base_url: str = ""
     llm_thinking_level: str = "low"
+    llm_max_requests_per_minute: int = Field(default=12, ge=0)
     api_key: str = Field(default="", repr=False)
     backend_url: str = "http://localhost:8000"
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:8501"])
