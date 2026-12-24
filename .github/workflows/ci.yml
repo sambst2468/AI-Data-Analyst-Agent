@@ -43,9 +43,12 @@ jobs:
         run: pytest --cov=app --cov-fail-under=85
 
       - name: Dependency vulnerability audit
+        # Temporary ignore for CVE-2026-137940 (Pillow ImageMath INT32_MIN / -1 FPE; no patched release on PyPI,
+        # ImageMath is unused by app/ui/scripts and dependencies, and only chartsheet drawings in XLSX could call PIL.Image.open).
+        # remove when pillow >= 13.1.0 is on PyPI
         run: |
-          pip-audit -r requirements.lock --no-deps --disable-pip
-          pip-audit -r requirements.runtime.lock --no-deps --disable-pip
+          pip-audit -r requirements.lock --no-deps --disable-pip --ignore-vuln CVE-2026-137940
+          pip-audit -r requirements.runtime.lock --no-deps --disable-pip --ignore-vuln CVE-2026-137940
 
   e2e:
     runs-on: ubuntu-latest
