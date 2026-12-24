@@ -1,6 +1,7 @@
+import re
 import time
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from app.agent.context import build_planner_prompt
 from app.agent.prompts import PLANNER_PROMPT_VERSION, get_planner_prompt
@@ -580,8 +581,20 @@ def ask_question(
         )
         insights = []
         if include_insights:
-            facts = build_facts_from_query(exec_result.columns, exec_result.rows, pii_columns)
-            insights, ins_usage = generate_grounded_insights(facts, llm, settings.llm_timeout_s)
+            facts = build_facts_from_query(
+                exec_result.columns,
+                exec_result.rows,
+                pii_columns,
+                profile=profile,
+                code=selected_plan.code,
+            )
+            query_scope = _classify_query_result_scope(selected_plan.code, exec_result.rows)
+            insights, ins_usage = generate_grounded_insights(
+                facts,
+                llm,
+                settings.llm_timeout_s,
+                query_result_scope=query_scope,
+            )
             _accumulate_usage(total_usage, ins_usage)
 
         warnings: list[str] = []
@@ -619,6 +632,23 @@ def ask_question(
         prompt_version=resolved_prompt_version,
     )
     return response
+
+
+_TOP_N_QUERY_RE = re.compile(
+    r"\blimit\s+\d+\b|\.(?:head|nlargest|nsmallest)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _classify_query_result_scope(
+    code: str | None,
+    rows: list[list[Any]],
+) -> Literal["general", "single_row", "top_n"]:
+    if len(rows) == 1:
+        return "single_row"
+    if code and _TOP_N_QUERY_RE.search(code):
+        return "top_n"
+    return "general"
 
 
 def _accumulate_usage(total: LLMUsage, delta: LLMUsage) -> None:

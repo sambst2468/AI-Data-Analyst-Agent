@@ -9,6 +9,7 @@ from app.schemas.analytics import FactItem, InsightDraft, InsightList, RenderedI
 
 _PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
 _DIGIT_RE = re.compile(r"\d")
+_TYPICAL_LEVELS_RE = re.compile(r"\btypical\s+levels?\b", re.IGNORECASE)
 
 INSIGHTS_SYSTEM_PROMPT = (
     "You write clear business insights for a business manager using ONLY the provided fact IDs.\n"
@@ -19,6 +20,10 @@ INSIGHTS_SYSTEM_PROMPT = (
     "- Explain trends in practical terms (for example: 'Across {f1} {f1_label}, typical growth "
     "is about {f2} per period.') and name any flagged period placeholder such as {f5} "
     "when present.\n"
+    "- Never write a 'typical levels' observation or generalize typical levels from a single row "
+    "or a top-N list of groups.\n"
+    "- Only emit a comparison insight when an overall baseline rate fact is provided (comparing "
+    "the group's rate against the overall rate).\n"
     "- Fact labels are lowercase phrases for mid-sentence use. Start sentences naturally with a "
     "capitalized word (for example 'Across', 'The', or 'An') rather than starting mid-phrase.\n"
     "- Each template may reference fact values with {f1} and labels with {f1_label}.\n"
@@ -44,6 +49,9 @@ def verify_insight_template(
 
     if _DIGIT_RE.search(stripped_braces):
         return "Insight template must not contain digits outside placeholders."
+
+    if _TYPICAL_LEVELS_RE.search(stripped_braces):
+        return "Insight template must not emit a typical levels observation."
 
     placeholders = _PLACEHOLDER_RE.findall(template)
     if not placeholders:
@@ -143,8 +151,30 @@ def _fallback_template_for_fact(fact: FactItem) -> str:
 def build_deterministic_insights(facts: list[FactItem]) -> list[RenderedInsight]:
     """Build safe deterministic insight sentences from computed facts."""
     facts_by_id = {fact.id: fact for fact in facts}
+    overall_fact = next(
+        (fact for fact in facts if fact.label.lower().startswith("overall ")),
+        None,
+    )
     rendered: list[RenderedInsight] = []
-    for fact in facts[:5]:
+    if overall_fact is not None and facts and facts[0].id != overall_fact.id:
+        lead = facts[0]
+        draft = InsightDraft(
+            type="observation",
+            template=(
+                f"{{{lead.id}_label}} is {{{lead.id}}} compared to "
+                f"{{{overall_fact.id}_label}} of {{{overall_fact.id}}}."
+            ),
+            fact_ids=[lead.id, overall_fact.id],
+        )
+        item = render_insight(draft, facts_by_id, source="fallback")
+        if item.text:
+            item = item.model_copy(update={"text": item.text[:1].upper() + item.text[1:]})
+        rendered.append(item)
+        remaining = [f for f in facts[1:] if f.id != overall_fact.id][:4]
+    else:
+        remaining = facts[:5]
+
+    for fact in remaining:
         draft = InsightDraft(
             type="observation",
             template=_fallback_template_for_fact(fact),
@@ -161,10 +191,19 @@ def generate_grounded_insights(
     facts: list[FactItem],
     llm: LLMProvider,
     timeout_s: int,
+    *,
+    query_result_scope: Literal["general", "single_row", "top_n"] = "general",
 ) -> tuple[list[RenderedInsight], LLMUsage]:
     """Generate, verify, retry once, and render grounded insights with fallback."""
     if not facts:
         return [], LLMUsage()
+
+    overall_fact = next(
+        (fact for fact in facts if fact.label.lower().startswith("overall ")),
+        None,
+    )
+    if query_result_scope in {"single_row", "top_n"} and overall_fact is None:
+        return build_deterministic_insights(facts), LLMUsage()
 
     facts_by_id = {fact.id: fact for fact in facts}
     total_usage = LLMUsage()
@@ -199,6 +238,16 @@ def generate_grounded_insights(
                 errors.append(err)
             else:
                 verified.append(render_insight(draft, facts_by_id))
+
+        if (
+            not errors
+            and query_result_scope in {"single_row", "top_n"}
+            and overall_fact is not None
+            and not any(overall_fact.id in item.fact_ids for item in verified)
+        ):
+            errors.append(
+                f"Single-row or top-N insight must include comparison against '{overall_fact.id}'."
+            )
 
         if errors:
             last_error = "; ".join(errors)

@@ -1,3 +1,4 @@
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -702,3 +703,195 @@ def test_openai_compat_rate_limit_headers_and_daily_quota(
     with pytest.raises(UpstreamLLMError, match="daily quota exceeded"):
         provider.generate_text(system_prompt="s", user_prompt="u", timeout_s=5)
     assert len(sleeps) == 1
+
+
+def test_attrition_top1_insights_behavior(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.analytics.facts import build_facts_from_query
+    from app.analytics.insights import generate_grounded_insights, verify_insight_template
+    from app.ingestion.cleaner import clean_table
+    from app.ingestion.loader import load_csv_table
+    from app.ingestion.profiler import profile_dataframe
+    from app.llm.fake import FakeLLM
+    from app.main import create_app
+    from app.schemas.analytics import InsightDraft, InsightList
+    from app.schemas.plan import ChartSpec
+
+    columns = ["department", "headcount", "leavers", "attrition_rate"]
+    top1_rows = [["Sales", 40, 12, 30.0]]
+
+    facts_no_overall = build_facts_from_query(columns, top1_rows, set())
+    assert len(facts_no_overall) == 1
+    assert facts_no_overall[0].label == "Sales attrition rate"
+
+    no_overall_llm = FakeLLM(
+        insight_responses=[
+            InsightList(
+                insights=[
+                    InsightDraft(
+                        type="observation",
+                        template="Sales shows typical levels at {f1}.",
+                        fact_ids=["f1"],
+                    )
+                ]
+            )
+        ]
+    )
+    rendered_no_overall, _ = generate_grounded_insights(
+        facts_no_overall,
+        no_overall_llm,
+        timeout_s=5,
+        query_result_scope="single_row",
+    )
+    assert len(no_overall_llm.calls) == 0
+    assert rendered_no_overall
+    assert all(item.source == "fallback" for item in rendered_no_overall)
+    assert rendered_no_overall[0].text == "Sales attrition rate is 30.0%."
+    assert "typical levels" not in rendered_no_overall[0].text.lower()
+
+    top2_rows = [["Sales", 40, 12, 30.0], ["HR", 10, 2, 20.0]]
+    top2_facts = build_facts_from_query(
+        columns,
+        top2_rows,
+        set(),
+        code="SELECT department, headcount, leavers, attrition_rate FROM data LIMIT 2",
+    )
+    top2_llm = FakeLLM(insight_responses=[])
+    rendered_top2, _ = generate_grounded_insights(
+        top2_facts,
+        top2_llm,
+        timeout_s=5,
+        query_result_scope="top_n",
+    )
+    assert len(top2_llm.calls) == 0
+    assert all(item.source == "fallback" for item in rendered_top2)
+
+    hr_bytes = (Path(__file__).resolve().parent.parent / "fixtures" / "hr.csv").read_bytes()
+    raw_hr = load_csv_table(hr_bytes, max_rows=5000, max_columns=200)
+    cleaned_hr, cleaning_meta = clean_table(raw_hr)
+    hr_profile = profile_dataframe(cleaned_hr, cleaning_meta.column_map)
+    top1_sql = (
+        "SELECT department, COUNT(*) AS headcount, "
+        "SUM(CASE WHEN attrition = 'Yes' THEN 1 ELSE 0 END) AS leavers, "
+        "ROUND(SUM(CASE WHEN attrition = 'Yes' THEN 1 ELSE 0 END) * 100.0 / COUNT(*), 1) "
+        "AS attrition_rate FROM data GROUP BY department ORDER BY attrition_rate DESC LIMIT 1"
+    )
+    facts_with_overall = build_facts_from_query(
+        columns,
+        top1_rows,
+        set(),
+        profile=hr_profile,
+        code=top1_sql,
+    )
+    assert len(facts_with_overall) == 2
+    assert facts_with_overall[0].label == "Sales attrition rate"
+    assert facts_with_overall[1].label == "overall attrition rate"
+    assert facts_with_overall[1].value == pytest.approx(17.0)
+    assert facts_with_overall[1].n == 200
+
+    bad_typical = InsightDraft(
+        type="observation",
+        template="{f1_label} is at typical levels of {f1}.",
+        fact_ids=["f1"],
+    )
+    assert (
+        verify_insight_template(
+            bad_typical,
+            {f.id: f for f in facts_with_overall},
+        )
+        is not None
+    )
+
+    retry_llm = FakeLLM(
+        insight_responses=[
+            InsightList(insights=[bad_typical]),
+            InsightList(
+                insights=[
+                    InsightDraft(
+                        type="observation",
+                        template="{f1_label} ({f1}) exceeds {f2_label} ({f2}).",
+                        fact_ids=["f1", "f2"],
+                    )
+                ]
+            ),
+        ]
+    )
+    rendered_cmp, _ = generate_grounded_insights(
+        facts_with_overall,
+        retry_llm,
+        timeout_s=5,
+        query_result_scope="single_row",
+    )
+    assert len(retry_llm.calls) == 2
+    assert len(rendered_cmp) == 1
+    assert rendered_cmp[0].source == "model"
+    assert rendered_cmp[0].text == (
+        "Sales attrition rate (30.0%) exceeds overall attrition rate (17.0%)."
+    )
+
+    always_bad_llm = FakeLLM(
+        insight_responses=[
+            InsightList(insights=[bad_typical]),
+            InsightList(insights=[bad_typical]),
+        ]
+    )
+    rendered_fallback, _ = generate_grounded_insights(
+        facts_with_overall,
+        always_bad_llm,
+        timeout_s=5,
+        query_result_scope="single_row",
+    )
+    assert rendered_fallback[0].source == "fallback"
+    assert rendered_fallback[0].text == (
+        "Sales attrition rate is 30.0% compared to overall attrition rate of 17.0%."
+    )
+
+    app_settings = Settings(
+        _env_file=None,
+        api_key="test-key",
+        data_dir=tmp_path / "data",
+        llm_provider="fake",
+        llm_model="fake-model",
+    )
+    app = create_app(settings=app_settings)
+    app.state.llm_provider = FakeLLM(
+        structured_responses=[
+            AnalysisPlan(
+                intent="query",
+                engine="sql",
+                code=top1_sql,
+                chart=ChartSpec(type="bar", x="department", y="attrition_rate", title="Top 1"),
+            )
+        ],
+        insight_responses=[
+            InsightList(
+                insights=[
+                    InsightDraft(
+                        type="observation",
+                        template="{f1_label} is {f1} versus {f2_label} of {f2}.",
+                        fact_ids=["f1", "f2"],
+                    )
+                ]
+            )
+        ],
+    )
+    headers = {"X-API-Key": "test-key", "X-Session-ID": "sess-top1"}
+    with TestClient(app) as client:
+        up = client.post(
+            "/api/v1/datasets",
+            headers=headers,
+            files={"file": ("hr.csv", hr_bytes, "text/csv")},
+        )
+        assert up.status_code == 200
+        ask_resp = client.post(
+            f"/api/v1/datasets/{up.json()['dataset_id']}/ask",
+            headers=headers,
+            json={"question": "Which department has the highest attrition rate?"},
+        )
+        assert ask_resp.status_code == 200
+        body = ask_resp.json()
+        assert body["insights"][0]["source"] == "model"
+        assert "30.0%" in body["insights"][0]["text"]
+        assert "17.0%" in body["insights"][0]["text"]
+        assert "typical levels" not in body["insights"][0]["text"].lower()
